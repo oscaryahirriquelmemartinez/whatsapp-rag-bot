@@ -1,6 +1,8 @@
 """Configuración de la aplicación leída exclusivamente desde variables de entorno."""
 
 from functools import lru_cache
+from typing import Literal
+from urllib.parse import urlparse
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -13,7 +15,7 @@ class Settings(BaseSettings):
         env_ignore_empty=True,
     )
 
-    app_env: str = "local"
+    app_env: Literal["local", "development", "staging", "production"] = "local"
     database_url: str = ""
     redis_url: str = ""
     crm_base_url: str = ""
@@ -34,12 +36,20 @@ class Settings(BaseSettings):
         values: dict[str, str] = {
             "database_url": self.database_url,
             "redis_url": self.redis_url,
+            "crm_base_url": self.crm_base_url,
             "crm_api_token": self.crm_api_token.get_secret_value(),
+            "internal_alert_webhook_url": self.internal_alert_webhook_url,
             "internal_alert_secret": self.internal_alert_secret.get_secret_value(),
         }
         missing = [name for name, value in values.items() if not value.strip()]
         if missing:
             raise ValueError(f"Faltan variables obligatorias en producción: {', '.join(missing)}")
+        for name in ("crm_base_url", "internal_alert_webhook_url"):
+            value = values[name]
+            if not value.lower().startswith(("http://", "https://")):
+                raise ValueError(f"{name} debe empezar con http:// o https://")
+            if any(ch.isspace() for ch in value) or not urlparse(value).hostname:
+                raise ValueError(f"{name} debe ser una URL sin espacios y con host")
         return self
 
     @property

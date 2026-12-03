@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import random
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from enum import StrEnum
 from typing import Any, Literal, Protocol, TypeVar
@@ -49,6 +50,7 @@ class SupportTicketRequest(BaseModel):
     summary: str
     handoff: HandoffData
     after_hours: bool = False
+    idempotency_key: str | None = None
 
 
 class SupportTicketResponse(BaseModel):
@@ -87,6 +89,8 @@ class CircuitOpenError(RuntimeError):
 
 
 class AsyncCircuitBreaker:
+    """Abre tras N fallos consecutivos; en HALF_OPEN permite una sola sonda en vuelo."""
+
     def __init__(
         self,
         failure_threshold: int = 5,
@@ -98,6 +102,8 @@ class AsyncCircuitBreaker:
         self._clock = clock
         self._failures = 0
         self._opened_at: float | None = None
+        self._probe_in_flight = False
+        self._epoch = 0  # cambia en cada apertura/cierre
 
     @property
     def state(self) -> CircuitState:
@@ -108,18 +114,41 @@ class AsyncCircuitBreaker:
         return CircuitState.OPEN
 
     async def call(self, func: Callable[[], Awaitable[T]]) -> T:
-        if self.state is CircuitState.OPEN:
+        state = self.state
+        if state is CircuitState.OPEN:
             raise CircuitOpenError("circuit breaker abierto")
+        is_probe = state is CircuitState.HALF_OPEN
+        if is_probe:
+            if self._probe_in_flight:
+                raise CircuitOpenError("sonda en vuelo: circuit breaker en HALF_OPEN")
+            self._probe_in_flight = True
+        epoch = self._epoch
         try:
             result = await func()
-        except Exception:
-            self._failures += 1
-            if self._failures >= self._threshold or self.state is CircuitState.HALF_OPEN:
-                self._opened_at = self._clock()
+        except asyncio.CancelledError:
+            # Ni abre ni cierra: solo libera la sonda para que otra pueda intentarlo.
+            if is_probe:
+                self._probe_in_flight = False
             raise
-        self._failures = 0
-        self._opened_at = None
+        except Exception:
+            if is_probe:
+                self._probe_in_flight = False
+                self._open()
+            elif epoch == self._epoch:  # ignora fallos de llamadas de una época anterior
+                self._failures += 1
+                if self._failures >= self._threshold:
+                    self._open()
+            raise
+        if is_probe or self._opened_at is None:
+            self._failures = 0
+            self._opened_at = None
+            self._probe_in_flight = False
+            self._epoch += 1
         return result
+
+    def _open(self) -> None:
+        self._opened_at = self._clock()
+        self._epoch += 1
 
 
 async def send_with_retry(
@@ -134,13 +163,23 @@ async def send_with_retry(
     rng: Callable[[], float] = random.random,
     **kwargs: Any,
 ) -> httpx.Response:
-    """Reintenta solo HTTP 429/500/502/503/504 (máx. 3 intentos, backoff exponencial + jitter)."""
+    """Reintenta HTTP 429/500/502/503/504 y errores de transporte (máx. 3 intentos totales).
+
+    Backoff exponencial con full jitter. 400/401/403/404 y demás 4xx nunca se reintentan.
+    """
     attempts = min(max_attempts, MAX_ATTEMPTS)
     attempt = 1
     while True:
-        response = await client.request(method, url, **kwargs)
-        if response.status_code not in RETRYABLE_STATUS or attempt >= attempts:
-            return response
+        try:
+            response = await client.request(method, url, **kwargs)
+        except httpx.UnsupportedProtocol:
+            raise
+        except httpx.TransportError:
+            if attempt >= attempts:
+                raise
+        else:
+            if response.status_code not in RETRYABLE_STATUS or attempt >= attempts:
+                return response
         await sleep(rng() * min(max_delay, base_delay * 2 ** (attempt - 1)))
         attempt += 1
 
@@ -166,10 +205,19 @@ class HttpCRMClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    async def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        extra_headers: dict[str, str] | None = None,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        headers = {**self._headers, **(extra_headers or {})}
+
         async def attempt() -> httpx.Response:
             response = await send_with_retry(
-                self._client, method, path, headers=self._headers, sleep=self._sleep, **kwargs
+                self._client, method, path, headers=headers, sleep=self._sleep, **kwargs
             )
             if response.status_code in RETRYABLE_STATUS:
                 response.raise_for_status()
@@ -185,7 +233,14 @@ class HttpCRMClient:
         return LeadProfile.model_validate(response.json())
 
     async def create_support_ticket(self, request: SupportTicketRequest) -> SupportTicketResponse:
-        response = await self._request("POST", "/tickets", json=request.model_dump(mode="json"))
+        # La clave se fija UNA vez: todos los reintentos envían el mismo Idempotency-Key.
+        key = request.idempotency_key or str(uuid.uuid4())
+        response = await self._request(
+            "POST",
+            "/tickets",
+            extra_headers={"Idempotency-Key": key},
+            json=request.model_dump(mode="json", exclude={"idempotency_key"}),
+        )
         response.raise_for_status()
         return SupportTicketResponse.model_validate(response.json())
 
