@@ -1,0 +1,244 @@
+"""Clientes CRM y alertas internas: asíncronos, con timeout, reintentos y circuit breaker."""
+
+import asyncio
+import hashlib
+import hmac
+import random
+import time
+from collections.abc import Awaitable, Callable
+from enum import StrEnum
+from typing import Any, Literal, Protocol, TypeVar
+
+import httpx
+from pydantic import BaseModel, ConfigDict
+
+from src.schemas.chat import HandoffData
+
+T = TypeVar("T")
+
+RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+MAX_ATTEMPTS = 3
+
+
+class LeadProfile(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    phone: str
+    nombre: str | None = None
+    correo: str | None = None
+    nombre_de_la_agencia: str | None = None
+    manager: str | None = None
+    numero_de_pedido: str | None = None
+
+    def to_handoff_data(self) -> HandoffData:
+        return HandoffData(
+            nombre=self.nombre,
+            correo=self.correo,
+            nombre_de_la_agencia=self.nombre_de_la_agencia,
+            manager=self.manager,
+            numero_de_pedido=self.numero_de_pedido,
+        )
+
+
+class SupportTicketRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tenant_id: str
+    phone: str
+    language: Literal["es", "en"]
+    summary: str
+    handoff: HandoffData
+    after_hours: bool = False
+
+
+class SupportTicketResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ticket_id: str
+    status: str = "open"
+
+
+class SupervisorAlertPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tenant_id: str
+    reason: str
+    severity: Literal["info", "warning", "critical"] = "warning"
+    ticket_id: str | None = None
+    summary: str = ""
+
+
+class CRMClient(Protocol):
+    async def get_lead_profile(self, phone: str) -> LeadProfile | None: ...
+
+    async def create_support_ticket(
+        self, request: SupportTicketRequest
+    ) -> SupportTicketResponse: ...
+
+
+class CircuitState(StrEnum):
+    CLOSED = "closed"
+    OPEN = "open"
+    HALF_OPEN = "half_open"
+
+
+class CircuitOpenError(RuntimeError):
+    """El circuit breaker está abierto: la llamada no se intentó."""
+
+
+class AsyncCircuitBreaker:
+    def __init__(
+        self,
+        failure_threshold: int = 5,
+        recovery_timeout: float = 30.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._threshold = failure_threshold
+        self._recovery = recovery_timeout
+        self._clock = clock
+        self._failures = 0
+        self._opened_at: float | None = None
+
+    @property
+    def state(self) -> CircuitState:
+        if self._opened_at is None:
+            return CircuitState.CLOSED
+        if self._clock() - self._opened_at >= self._recovery:
+            return CircuitState.HALF_OPEN
+        return CircuitState.OPEN
+
+    async def call(self, func: Callable[[], Awaitable[T]]) -> T:
+        if self.state is CircuitState.OPEN:
+            raise CircuitOpenError("circuit breaker abierto")
+        try:
+            result = await func()
+        except Exception:
+            self._failures += 1
+            if self._failures >= self._threshold or self.state is CircuitState.HALF_OPEN:
+                self._opened_at = self._clock()
+            raise
+        self._failures = 0
+        self._opened_at = None
+        return result
+
+
+async def send_with_retry(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    *,
+    max_attempts: int = MAX_ATTEMPTS,
+    base_delay: float = 0.5,
+    max_delay: float = 8.0,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    rng: Callable[[], float] = random.random,
+    **kwargs: Any,
+) -> httpx.Response:
+    """Reintenta solo HTTP 429/500/502/503/504 (máx. 3 intentos, backoff exponencial + jitter)."""
+    attempts = min(max_attempts, MAX_ATTEMPTS)
+    attempt = 1
+    while True:
+        response = await client.request(method, url, **kwargs)
+        if response.status_code not in RETRYABLE_STATUS or attempt >= attempts:
+            return response
+        await sleep(rng() * min(max_delay, base_delay * 2 ** (attempt - 1)))
+        attempt += 1
+
+
+class HttpCRMClient:
+    def __init__(
+        self,
+        base_url: str,
+        api_token: str,
+        *,
+        timeout_seconds: float = 10.0,
+        client: httpx.AsyncClient | None = None,
+        breaker: AsyncCircuitBreaker | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        self._client = client or httpx.AsyncClient(
+            base_url=base_url, timeout=httpx.Timeout(timeout_seconds)
+        )
+        self._headers = {"Authorization": f"Bearer {api_token}"}
+        self._breaker = breaker or AsyncCircuitBreaker()
+        self._sleep = sleep
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    async def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+        async def attempt() -> httpx.Response:
+            response = await send_with_retry(
+                self._client, method, path, headers=self._headers, sleep=self._sleep, **kwargs
+            )
+            if response.status_code in RETRYABLE_STATUS:
+                response.raise_for_status()
+            return response
+
+        return await self._breaker.call(attempt)
+
+    async def get_lead_profile(self, phone: str) -> LeadProfile | None:
+        response = await self._request("GET", "/leads", params={"phone": phone})
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return LeadProfile.model_validate(response.json())
+
+    async def create_support_ticket(self, request: SupportTicketRequest) -> SupportTicketResponse:
+        response = await self._request("POST", "/tickets", json=request.model_dump(mode="json"))
+        response.raise_for_status()
+        return SupportTicketResponse.model_validate(response.json())
+
+
+class SignedWebhookAlertClient:
+    def __init__(
+        self,
+        webhook_url: str,
+        secret: str,
+        *,
+        timeout_seconds: float = 10.0,
+        client: httpx.AsyncClient | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._url = webhook_url
+        self._secret = secret.encode()
+        self._client = client or httpx.AsyncClient(timeout=httpx.Timeout(timeout_seconds))
+        self._sleep = sleep
+        self._clock = clock
+
+    @staticmethod
+    def sign(secret: bytes, timestamp: str, body: bytes) -> str:
+        message = timestamp.encode() + b"." + body
+        return hmac.new(secret, message, hashlib.sha256).hexdigest()
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    async def send(self, payload: SupervisorAlertPayload) -> None:
+        body = payload.model_dump_json().encode()
+        timestamp = str(int(self._clock()))
+        headers = {
+            "Content-Type": "application/json",
+            "X-Timestamp": timestamp,
+            "X-Signature": f"sha256={self.sign(self._secret, timestamp, body)}",
+        }
+        response = await send_with_retry(
+            self._client, "POST", self._url, headers=headers, content=body, sleep=self._sleep
+        )
+        response.raise_for_status()
+
+
+class StubCRMClient:
+    """CRM determinista en memoria para tests."""
+
+    def __init__(self, profiles: dict[str, LeadProfile] | None = None) -> None:
+        self.profiles = profiles or {}
+        self.tickets: list[SupportTicketRequest] = []
+
+    async def get_lead_profile(self, phone: str) -> LeadProfile | None:
+        return self.profiles.get(phone)
+
+    async def create_support_ticket(self, request: SupportTicketRequest) -> SupportTicketResponse:
+        self.tickets.append(request)
+        return SupportTicketResponse(ticket_id=f"TCK-{len(self.tickets):04d}")
