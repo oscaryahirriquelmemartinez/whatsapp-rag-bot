@@ -7,6 +7,8 @@ import sys
 from datetime import UTC, datetime
 from typing import Any
 
+from src.observability.context import current_context
+
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _PHONE_RE = re.compile(r"\+?\d[\d\s().-]{7,}\d")
 _SENSITIVE_KEY_PARTS = (
@@ -22,8 +24,6 @@ _SENSITIVE_KEY_PARTS = (
     "private_key",
     "signature",
 )
-# Métricas de uso de LLM: contienen "token" pero no son secretos.
-_USAGE_KEY_SUFFIX = "_tokens"
 _SECRET_PATTERNS = (
     (re.compile(r"(://)[^/\s:@]+:[^/\s@]+@"), r"\1[REDACTED]@"),
     (re.compile(r"\bBearer\s+[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE), "Bearer [REDACTED]"),
@@ -51,11 +51,27 @@ _STANDARD_ATTRS = frozenset(vars(logging.makeLogRecord({}))) | {"message", "asct
 GENERIC_CLIENT_ERROR = "Ocurrió un error interno. Intenta de nuevo más tarde."
 
 
+# Métricas de uso del LLM: únicos valores numéricos con "token" en la clave que NO son secretos.
+LLM_METRIC_KEYS = frozenset(
+    {
+        "input_tokens",
+        "output_tokens",
+        "tokens_in",
+        "tokens_out",
+        "total_tokens",
+        "max_tokens",
+        "cached_tokens",
+        "prompt_tokens",  # alias de uso estilo OpenAI (test_logging de Fase 1)
+        "completion_tokens",
+    }
+)
+
+
 def is_sensitive_key(key: str, value: Any = None) -> bool:
     normalized = key.lower().replace("-", "_")
     is_count = isinstance(value, int | float) and not isinstance(value, bool)
-    if is_count and (normalized.endswith(_USAGE_KEY_SUFFIX) or normalized == "max_tokens"):
-        return False
+    if is_count and normalized in LLM_METRIC_KEYS:
+        return False  # allowlist explícita; `otp_token=482910` u otras claves siguen redactadas
     return any(part in normalized for part in _SENSITIVE_KEY_PARTS)
 
 
@@ -98,6 +114,11 @@ class JsonFormatter(logging.Formatter):
             "logger": record.name,
             "message": mask_pii(record.getMessage()),
         }
+        ctx = current_context()
+        if ctx is not None:
+            payload.update(
+                request_id=ctx.request_id, tenant_id=ctx.tenant_id, user_hash=ctx.user_hash
+            )
         for key, value in record.__dict__.items():
             if key in _STANDARD_ATTRS or key.startswith("_"):
                 continue

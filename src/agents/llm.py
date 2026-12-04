@@ -116,6 +116,14 @@ class AnthropicBackend:
         return RawCompletion(text, message.usage.input_tokens, message.usage.output_tokens)
 
 
+class LLMCompleter(Protocol):
+    """Lo que necesitan agente, planificador y juez: LLMGateway o un doble offline."""
+
+    async def complete(
+        self, system: str, user: str, *, budget_seconds: float | None = None
+    ) -> tuple[str, LLMUsage]: ...
+
+
 @dataclass
 class _Ledger:
     wasted: float = 0.0  # costo de intentos sin texto útil (refusal / vacío)
@@ -158,14 +166,22 @@ class LLMGateway:
         price_in, price_out = self._prices[model]
         return (input_tokens * price_in + output_tokens * price_out) / 1_000_000
 
-    async def complete(self, system: str, user: str) -> tuple[str, LLMUsage]:
-        """Completa con deadline TOTAL compartido entre reintentos y fallback."""
+    async def complete(
+        self, system: str, user: str, *, budget_seconds: float | None = None
+    ) -> tuple[str, LLMUsage]:
+        """Completa con deadline TOTAL compartido entre reintentos y fallback.
+
+        `budget_seconds` es lo que queda del turno; el deadline efectivo es el menor de ambos.
+        """
         ledger = _Ledger()
+        deadline = self._deadline if budget_seconds is None else min(self._deadline, budget_seconds)
+        if deadline <= 0:
+            raise LLMUnavailableError("sin presupuesto de tiempo para el LLM")
         try:
-            async with asyncio.timeout(self._deadline):
+            async with asyncio.timeout(deadline):
                 return await self._complete(system, user, ledger)
         except TimeoutError:
-            logger.warning("llm_deadline_exceeded", extra={"deadline_s": self._deadline})
+            logger.warning("llm_deadline_exceeded", extra={"deadline_s": round(deadline, 3)})
             raise LLMUnavailableError("deadline total excedido", ledger.wasted) from None
 
     async def _complete(self, system: str, user: str, ledger: "_Ledger") -> tuple[str, LLMUsage]:

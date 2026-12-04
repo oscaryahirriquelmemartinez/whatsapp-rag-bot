@@ -72,7 +72,8 @@ class HttpEmbeddingClient:
         model: str,
         *,
         dims: int = 1536,
-        timeout_seconds: float = 20.0,
+        timeout_seconds: float = 1.0,
+        max_attempts: int = 2,
         batch_size: int = 64,
         client: httpx.AsyncClient | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -80,6 +81,7 @@ class HttpEmbeddingClient:
         self.dims = dims
         self._model = model
         self._batch = batch_size
+        self._max_attempts = max_attempts
         self._sleep = sleep
         self._headers = {"Authorization": f"Bearer {api_key}"}
         self._client = client or httpx.AsyncClient(
@@ -102,6 +104,7 @@ class HttpEmbeddingClient:
             "/embeddings",
             headers=self._headers,
             json={"model": self._model, "input": batch, "dimensions": self.dims},
+            max_attempts=self._max_attempts,
             sleep=self._sleep,
         )
         response.raise_for_status()

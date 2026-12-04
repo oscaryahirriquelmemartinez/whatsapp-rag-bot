@@ -10,7 +10,7 @@ from enum import StrEnum
 from typing import Any, Literal, Protocol, TypeVar
 
 import httpx
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from src.schemas.chat import HandoffData
 from src.tools.http import RETRYABLE_STATUS, send_with_retry
@@ -67,12 +67,36 @@ class SupervisorAlertPayload(BaseModel):
     summary: str = ""
 
 
+ORDER_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9-]{2,31}$"
+
+
+class CancelOrderRequest(BaseModel):
+    """Acción destructiva: solo se ejecuta tras confirmación humana explícita (HITL)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tenant_id: str
+    phone: str
+    order_id: str = Field(pattern=ORDER_ID_PATTERN)
+    reason: str | None = Field(default=None, max_length=200)
+    idempotency_key: str | None = None
+
+
+class CancelOrderResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    order_id: str
+    status: str
+
+
 class CRMClient(Protocol):
     async def get_lead_profile(self, phone: str) -> LeadProfile | None: ...
 
     async def create_support_ticket(
         self, request: SupportTicketRequest
     ) -> SupportTicketResponse: ...
+
+    async def cancel_order(self, request: CancelOrderRequest) -> CancelOrderResponse: ...
 
 
 class CircuitState(StrEnum):
@@ -196,6 +220,17 @@ class HttpCRMClient:
         response.raise_for_status()
         return LeadProfile.model_validate(response.json())
 
+    async def cancel_order(self, request: CancelOrderRequest) -> CancelOrderResponse:
+        key = request.idempotency_key or str(uuid.uuid4())
+        response = await self._request(
+            "POST",
+            f"/orders/{request.order_id}/cancel",
+            extra_headers={"Idempotency-Key": key},
+            json=request.model_dump(mode="json", exclude={"idempotency_key", "order_id"}),
+        )
+        response.raise_for_status()
+        return CancelOrderResponse.model_validate(response.json())
+
     async def create_support_ticket(self, request: SupportTicketRequest) -> SupportTicketResponse:
         # La clave se fija UNA vez: todos los reintentos envían el mismo Idempotency-Key.
         key = request.idempotency_key or str(uuid.uuid4())
@@ -254,6 +289,7 @@ class StubCRMClient:
     def __init__(self, profiles: dict[str, LeadProfile] | None = None) -> None:
         self.profiles = profiles or {}
         self.tickets: list[SupportTicketRequest] = []
+        self.cancellations: list[CancelOrderRequest] = []
 
     async def get_lead_profile(self, phone: str) -> LeadProfile | None:
         return self.profiles.get(phone)
@@ -261,3 +297,7 @@ class StubCRMClient:
     async def create_support_ticket(self, request: SupportTicketRequest) -> SupportTicketResponse:
         self.tickets.append(request)
         return SupportTicketResponse(ticket_id=f"TCK-{len(self.tickets):04d}")
+
+    async def cancel_order(self, request: CancelOrderRequest) -> CancelOrderResponse:
+        self.cancellations.append(request)
+        return CancelOrderResponse(order_id=request.order_id, status="cancelled")

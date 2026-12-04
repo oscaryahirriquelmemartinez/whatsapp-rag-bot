@@ -11,10 +11,12 @@ from pydantic import ValidationError
 
 from src.agents.budget import BudgetTracker
 from src.agents.guardrails import REFUSAL, detect_prompt_extraction
-from src.agents.llm import LLMGateway, LLMUnavailableError
+from src.agents.llm import LLMCompleter, LLMUnavailableError
 from src.observability.logging import get_logger, mask_pii, redact_secrets
+from src.observability.tracing import stage
 from src.retrieval.embeddings import Embedder
-from src.retrieval.search import hybrid_search
+from src.retrieval.rerank import Reranker
+from src.retrieval.search import RetrievalTimeoutError, search_with_status
 from src.schemas.agent import AgentResult, LLMUsage
 from src.schemas.chat import (
     LEGAL_DISCLAIMERS,
@@ -137,13 +139,17 @@ class RagAgent:
         self,
         pool: AsyncConnectionPool[Any],
         embedder: Embedder,
-        gateway: LLMGateway,
+        gateway: LLMCompleter,
         *,
         budget: BudgetTracker | None = None,
         allowed_domains: frozenset[str] = frozenset(),
         top_k: int = 5,
         candidates: int = 20,
         rrf_k: int = 60,
+        reranker: Reranker | None = None,
+        embed_budget_seconds: float | None = 1.5,
+        turn_budget_seconds: float = 5.0,
+        retrieval_budget_seconds: float | None = 2.5,
     ) -> None:
         self._pool = pool
         self._embedder = embedder
@@ -153,6 +159,10 @@ class RagAgent:
         self._top_k = top_k
         self._candidates = candidates
         self._rrf_k = rrf_k
+        self._reranker = reranker
+        self._embed_budget = embed_budget_seconds
+        self._turn_budget = turn_budget_seconds
+        self._retrieval_budget = retrieval_budget_seconds
 
     async def answer(
         self,
@@ -161,7 +171,16 @@ class RagAgent:
         history: list[HistoryMessage],
         *,
         acl_groups: list[str] | None = None,
+        user_id: str | None = None,
+        message_id: str | None = None,
+        budget_seconds: float | None = None,
     ) -> AgentResult:
+        turn_started = time.monotonic()
+        total_budget = self._turn_budget if budget_seconds is None else budget_seconds
+
+        def remaining() -> float:
+            return total_budget - (time.monotonic() - turn_started)
+
         language = detect_language(question)
         timings: dict[str, float] = {}
 
@@ -182,49 +201,85 @@ class RagAgent:
             return AgentResult(decision=_handoff("budget_exhausted", language), timings_ms=timings)
 
         started = time.perf_counter()
-        chunks = await hybrid_search(
-            self._pool,
-            self._embedder,
-            SearchRequest(
-                tenant_id=tenant_id,
-                query=mask_pii(question),
-                top_k=self._top_k,
-                acl_groups=acl_groups or [],
-            ),
-            candidates=self._candidates,
-            rrf_k=self._rrf_k,
+        embed_budget = (
+            remaining() if self._embed_budget is None else min(self._embed_budget, remaining())
         )
+        search_budget = (
+            remaining()
+            if self._retrieval_budget is None
+            else min(self._retrieval_budget, remaining())
+        )
+        try:
+            outcome = await search_with_status(
+                self._pool,
+                self._embedder,
+                SearchRequest(
+                    tenant_id=tenant_id,
+                    query=mask_pii(question),
+                    top_k=self._top_k,
+                    acl_groups=acl_groups or [],
+                ),
+                candidates=self._candidates,
+                rrf_k=self._rrf_k,
+                embed_budget_seconds=max(embed_budget, 0.001),
+                search_budget_seconds=max(search_budget, 0.001),
+                reranker=self._reranker,
+            )
+        except RetrievalTimeoutError:
+            timings["retrieval"] = (time.perf_counter() - started) * 1000
+            return AgentResult(decision=_handoff("retrieval_timeout", language), timings_ms=timings)
+        chunks = outcome.chunks
         timings["retrieval"] = (time.perf_counter() - started) * 1000
         if not chunks:
-            return AgentResult(decision=_handoff("no_context", language), timings_ms=timings)
-
-        started = time.perf_counter()
-        prompt = build_user_prompt(question, history, chunks, language)
-        try:
-            text, usage = await self._gateway.complete(SYSTEM_PROMPT, prompt)
-        except LLMUnavailableError as exc:
-            timings["llm"] = (time.perf_counter() - started) * 1000
-            if self._budget is not None and exc.wasted_cost_usd > 0:
-                await self._budget.record(
-                    LLMUsage(
-                        model="unavailable",
-                        input_tokens=0,
-                        output_tokens=0,
-                        cost_usd=exc.wasted_cost_usd,
-                    )
-                )
             return AgentResult(
-                decision=_handoff("llm_unavailable", language),
-                chunks_used=len(chunks),
+                decision=_handoff("no_context", language),
                 timings_ms=timings,
+                retrieval_degraded=outcome.degraded,
             )
-        timings["llm"] = (time.perf_counter() - started) * 1000
+
+        prompt = build_user_prompt(question, history, chunks, language)
+        started = time.perf_counter()
+        with stage("llm") as llm_span:
+            try:
+                text, usage = await self._gateway.complete(
+                    SYSTEM_PROMPT, prompt, budget_seconds=remaining()
+                )
+            except LLMUnavailableError as exc:
+                timings["llm"] = (time.perf_counter() - started) * 1000
+                llm_span.set("error_type", "LLMUnavailableError")
+                if self._budget is not None and exc.wasted_cost_usd > 0:
+                    await self._budget.record(
+                        LLMUsage(
+                            model="unavailable",
+                            input_tokens=0,
+                            output_tokens=0,
+                            cost_usd=exc.wasted_cost_usd,
+                        )
+                    )
+                return AgentResult(
+                    decision=_handoff("llm_unavailable", language),
+                    chunks_used=len(chunks),
+                    timings_ms=timings,
+                    retrieval_degraded=outcome.degraded,
+                )
+            timings["llm"] = (time.perf_counter() - started) * 1000
+            llm_span.set("llm_model", usage.model)
+            llm_span.set("input_tokens", usage.input_tokens)
+            llm_span.set("output_tokens", usage.output_tokens)
+            llm_span.set("cost_usd", round(usage.cost_usd, 6))
+            llm_span.set("fallback_used", usage.fallback_used)
+            llm_span.set("streaming", False)
+            llm_span.set("generation_ms", round(timings["llm"], 1))  # sin streaming: no hay TTFT
         if self._budget is not None:
             await self._budget.record(usage)
 
         decision = self._validate(parse_decision(text), chunks, language)
         return AgentResult(
-            decision=decision, usage=usage, chunks_used=len(chunks), timings_ms=timings
+            decision=decision,
+            usage=usage,
+            chunks_used=len(chunks),
+            timings_ms=timings,
+            retrieval_degraded=outcome.degraded,
         )
 
     def _validate(

@@ -86,3 +86,4 @@ class RetrievedChunk(BaseModel):
     score: float
     vector_rank: int | None = None
     lexical_rank: int | None = None
+    rerank_score: float | None = None

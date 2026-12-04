@@ -13,6 +13,7 @@ from src.agents.conversation import MessageProcessor
 from src.api.runner import BackgroundRunner
 from src.config import Settings
 from src.observability.logging import get_logger
+from src.observability.tracing import stage
 from src.schemas.whatsapp import InboundMessage, WaWebhookPayload
 
 logger = get_logger("whatsapp_rag_bot.webhook")
@@ -105,6 +106,13 @@ async def verify_webhook(
 @router.post("/webhook")
 async def receive_webhook(request: Request) -> Response:
     request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
+    with stage("webhook", request_id=request_id) as span:
+        response = await _handle_webhook(request, request_id)
+        span.set("http_status", response.status_code)
+        return response
+
+
+async def _handle_webhook(request: Request, request_id: str) -> Response:
     headers = {"X-Request-ID": request_id}
     container: Container | None = request.app.state.container
     if container is None:

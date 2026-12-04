@@ -142,7 +142,9 @@ async def test_success_marks_done_and_rate_limited_keeps_block(env: Env) -> None
 
 @pytest.mark.integration
 async def test_cancelled_before_reply_releases_claim_for_retry(env: Env) -> None:  # noqa: F811
-    async def hang(system: str, user: str) -> tuple[str, Any]:
+    async def hang(
+        system: str, user: str, *, budget_seconds: float | None = None
+    ) -> tuple[str, Any]:
         await asyncio.Event().wait()
         raise AssertionError
 

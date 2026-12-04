@@ -40,6 +40,7 @@ class Settings(BaseSettings):
             "claude-opus-5-5": (4.0, 20.0),
             "claude-sonnet-5-5": (2.0, 10.0),
             "claude-haiku-5-5": (0.1, 0.5),
+            "claude-fable-5-2": (8.0, 40.0),
         }
     )
 
@@ -47,6 +48,34 @@ class Settings(BaseSettings):
     embedding_api_key: SecretStr = SecretStr("")
     embedding_model: str = "text-embedding-3-small"
     embedding_dims: int = Field(default=1536, ge=1, le=2000)
+
+    # --- Fase 2: presupuesto de latencia (SLA P95: 5 s estándar / 20 s agéntico) -------------
+    embedding_timeout_seconds: float = Field(default=1.0, gt=0, le=30)  # por intento
+    embedding_max_attempts: int = Field(default=2, ge=1, le=3)
+    embedding_budget_seconds: float = Field(default=1.5, gt=0, le=30)  # total, incluye reintentos
+    retrieval_budget_seconds: float = Field(default=2.5, gt=0, le=30)  # embeddings + SQL + rerank
+    turn_budget_standard_seconds: float = Field(default=5.0, gt=0, le=60)
+    turn_budget_agentic_seconds: float = Field(default=20.0, gt=0, le=120)
+
+    # --- Fase 2: agente, herramientas y HITL -------------------------------------------------
+    max_tool_steps: int = Field(default=5, ge=1, le=10)
+    tool_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
+    hitl_ttl_seconds: int = Field(default=120, ge=5)
+    agentic_llm_planner_enabled: bool = False
+
+    # --- Fase 2: reranking opcional ----------------------------------------------------------
+    reranker: Literal["none", "local", "cohere"] = "none"
+    cohere_api_key: SecretStr = SecretStr("")
+    cohere_rerank_model: str = "rerank-multilingual-v3.0"
+    rerank_timeout_seconds: float = Field(default=1.5, gt=0, le=30)
+
+    # --- Fase 2: observabilidad --------------------------------------------------------------
+    # "otlp" usa OTEL_EXPORTER_OTLP_ENDPOINT / OTEL_EXPORTER_OTLP_HEADERS (p. ej. Langfuse).
+    otel_exporter: Literal["none", "otlp"] = "none"
+    otel_service_name: str = "whatsapp-rag-bot"
+
+    # --- Fase 2: evaluación ------------------------------------------------------------------
+    judge_model: str = "claude-fable-5-2"
 
     retrieval_top_k: int = Field(default=5, ge=1, le=20)
     retrieval_candidates: int = Field(default=20, ge=1, le=100)

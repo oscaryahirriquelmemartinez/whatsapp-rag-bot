@@ -6,7 +6,7 @@ Si los servicios no están disponibles los tests de integración se omiten, salv
 
 import os
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 import pytest
@@ -60,3 +60,34 @@ async def redis(prefix: str) -> AsyncIterator[Redis]:
         async for key in client.scan_iter(match=f"{prefix}*"):
             await client.delete(key)
         await client.aclose()
+
+
+@pytest_asyncio.fixture
+async def make_env(
+    pool: AsyncConnectionPool[Any], redis: Redis, prefix: str
+) -> AsyncIterator[Callable[..., Awaitable[Any]]]:
+    """Fábrica del entorno de la Fase 2 (acepta overrides de gateway, reranker, planner...)."""
+    import httpx
+
+    from tests.support import build_env
+
+    clients: list[httpx.AsyncClient] = []
+
+    def client_factory(app: Any) -> httpx.AsyncClient:
+        client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t")
+        clients.append(client)
+        return client
+
+    async def factory(**kwargs: Any) -> Any:
+        return await build_env(pool, redis, prefix, client_factory, **kwargs)
+
+    try:
+        yield factory
+    finally:
+        for client in clients:
+            await client.aclose()
+
+
+@pytest_asyncio.fixture
+async def agent_env(make_env: Callable[..., Awaitable[Any]]) -> Any:
+    return await make_env()

@@ -60,7 +60,9 @@ class FakeGateway:
         self.prompts: list[str] = []
         self.cost = cost
 
-    async def complete(self, system: str, user: str) -> tuple[str, LLMUsage]:
+    async def complete(
+        self, system: str, user: str, *, budget_seconds: float | None = None
+    ) -> tuple[str, LLMUsage]:
         self.prompts.append(user)
         item = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
         if isinstance(item, Exception):

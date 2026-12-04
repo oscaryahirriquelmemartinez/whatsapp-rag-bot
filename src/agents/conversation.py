@@ -5,14 +5,16 @@ import time
 import unicodedata
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Any, Literal, Protocol
 
 import httpx
 
-from src.agents.rag import RagAgent
 from src.agents.schedule import evaluate_support_schedule, get_after_hours_handoff_notice
 from src.memory.session import SessionStore, hash_identifier
+from src.observability.context import TurnContext, reset_turn_context, set_turn_context
 from src.observability.logging import get_logger
+from src.observability.tracing import stage
+from src.schemas.agent import AgentResult
 from src.schemas.chat import HandoffData
 from src.schemas.memory import HistoryMessage
 from src.schemas.whatsapp import InboundMessage
@@ -54,6 +56,20 @@ def sanitize_text(text: str) -> str:
     ).strip()
 
 
+class TurnHandler(Protocol):
+    """Contrato del agente que resuelve un turno (RagAgent u orquestador)."""
+
+    async def answer(
+        self,
+        tenant_id: str,
+        question: str,
+        history: list[HistoryMessage],
+        *,
+        user_id: str,
+        message_id: str = "",
+    ) -> AgentResult: ...
+
+
 @dataclass
 class _Progress:
     replied: bool = False
@@ -62,7 +78,7 @@ class _Progress:
 class MessageProcessor:
     def __init__(
         self,
-        agent: RagAgent,
+        agent: TurnHandler,
         sessions: SessionStore,
         sender: WhatsAppSender,
         crm: CRMClient,
@@ -84,13 +100,20 @@ class MessageProcessor:
     async def process(self, message: InboundMessage, request_id: str) -> Outcome:
         started = time.perf_counter()
         timings: dict[str, float] = {}
+        info: dict[str, Any] = {}
         outcome: Outcome = "error"
         action: str | None = None
+        user_hash = hash_identifier(message.user_id)[:12]
+        token = set_turn_context(TurnContext(request_id, message.tenant_id, user_hash))
         try:
-            outcome, action = await self._process(message, timings)
-        except Exception as exc:  # frontera del webhook: nunca propagar trazas al cliente
-            logger.error("message_failed", extra={"error_type": type(exc).__name__})
-            outcome = "error"
+            with stage("turn") as turn:
+                try:
+                    outcome, action = await self._process(message, timings, info)
+                except Exception as exc:  # frontera del webhook: nunca propagar trazas
+                    logger.error("message_failed", extra={"error_type": type(exc).__name__})
+                    outcome = "error"
+                turn.set("outcome", outcome)
+                turn.set("route", info.get("route"))
         finally:
             timings["total"] = (time.perf_counter() - started) * 1000
             logger.info(
@@ -98,24 +121,29 @@ class MessageProcessor:
                 extra={
                     "request_id": request_id,
                     "tenant_id": message.tenant_id,
-                    "user_hash": hash_identifier(message.user_id)[:12],
+                    "user_hash": user_hash,
                     "outcome": outcome,
                     "action": action,
                     "timings_ms": {k: round(v, 1) for k, v in timings.items()},
+                    **info,
                 },
             )
+            reset_turn_context(token)
         return outcome
 
     async def _process(
-        self, message: InboundMessage, timings: dict[str, float]
+        self, message: InboundMessage, timings: dict[str, float], info: dict[str, Any]
     ) -> tuple[Outcome, str | None]:
         tenant, message_id = message.tenant_id, message.message_id
-        if not await self._sessions.claim_message(tenant, message_id):
+        with stage("memory", op="claim") as mem:
+            claimed = await self._sessions.claim_message(tenant, message_id)
+            mem.set("claimed", claimed)
+        if not claimed:
             return "duplicate", None
 
         progress = _Progress()
         try:
-            result = await self._handle(message, timings, progress)
+            result = await self._handle(message, timings, progress, info)
         except (Exception, asyncio.CancelledError):
             # Sin respuesta al usuario -> liberar para que el reintento del webhook proceda.
             # Con respuesta ya enviada -> dejar `done` para no duplicarla.
@@ -134,7 +162,11 @@ class MessageProcessor:
             logger.error("complete_message_failed", extra={"error_type": type(exc).__name__})
 
     async def _handle(
-        self, message: InboundMessage, timings: dict[str, float], progress: "_Progress"
+        self,
+        message: InboundMessage,
+        timings: dict[str, float],
+        progress: "_Progress",
+        info: dict[str, Any],
     ) -> tuple[Outcome, str | None]:
         tenant, user = message.tenant_id, message.user_id
         text = sanitize_text(message.text)
@@ -145,17 +177,36 @@ class MessageProcessor:
             progress.replied = True
             return "too_long", None
 
-        limit = await self._sessions.check_rate_limit(
-            tenant, user, user_limit=self._user_limit, tenant_limit=self._tenant_limit
-        )
+        with stage("memory", op="rate_limit") as mem:
+            limit = await self._sessions.check_rate_limit(
+                tenant, user, user_limit=self._user_limit, tenant_limit=self._tenant_limit
+            )
+            mem.set("allowed", limit.allowed)
         if not limit.allowed:
             logger.warning("rate_limited", extra={"tenant_id": tenant, "scope": limit.scope})
             return "rate_limited", None
 
-        history = await self._sessions.get_history(tenant, user)
-        result = await self._agent.answer(tenant, text, history)
+        with stage("memory", op="history"):
+            history = await self._sessions.get_history(tenant, user)
+        result = await self._agent.answer(
+            tenant, text, history, user_id=user, message_id=message.message_id
+        )
         timings.update(result.timings_ms)
         decision = result.decision
+        info.update(
+            route=result.route,
+            tool_steps=result.tool_steps,
+            tool_outcomes=result.tool_outcomes,
+            retrieval_degraded=result.retrieval_degraded,
+            schema_errors=result.schema_errors,
+        )
+        if result.usage is not None:
+            info.update(
+                llm_model=result.usage.model,
+                input_tokens=result.usage.input_tokens,
+                output_tokens=result.usage.output_tokens,
+                cost_usd=round(result.usage.cost_usd, 6),
+            )
 
         started = time.perf_counter()
         if decision.action == "answer" and decision.answer:
@@ -187,7 +238,8 @@ class MessageProcessor:
         return outcome, decision.action
 
     async def _send(self, message: InboundMessage, body: str) -> None:
-        await self._sender.send_text(message.phone_number_id, message.user_id, body)
+        with stage("whatsapp_send"):
+            await self._sender.send_text(message.phone_number_id, message.user_id, body)
 
     async def _handoff(
         self,

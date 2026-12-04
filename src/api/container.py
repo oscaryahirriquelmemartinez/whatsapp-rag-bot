@@ -8,12 +8,18 @@ from redis.asyncio import Redis
 from src.agents.budget import BudgetTracker
 from src.agents.conversation import MessageProcessor
 from src.agents.llm import AnthropicBackend, LLMGateway
+from src.agents.orchestrator import AgentOrchestrator
 from src.agents.rag import RagAgent
+from src.agents.router import RuleRouter
+from src.agents.tool_loop import LLMPlanner
 from src.api.runner import BackgroundRunner
 from src.api.webhook import Container
 from src.config import Settings
+from src.memory.hitl import PendingActionStore
 from src.memory.session import SessionStore
 from src.retrieval.embeddings import HttpEmbeddingClient
+from src.retrieval.rerank import CohereReranker, LocalOverlapReranker, Reranker
+from src.tools.agent_tools import ToolExecutor
 from src.tools.crm import (
     CRMClient,
     HttpCRMClient,
@@ -50,7 +56,8 @@ async def build_container(settings: Settings, stack: AsyncExitStack) -> Containe
         settings.embedding_api_key.get_secret_value(),
         settings.embedding_model,
         dims=settings.embedding_dims,
-        timeout_seconds=settings.llm_timeout_seconds,
+        timeout_seconds=settings.embedding_timeout_seconds,
+        max_attempts=settings.embedding_max_attempts,
     )
     stack.push_async_callback(embedder.aclose)
 
@@ -73,19 +80,35 @@ async def build_container(settings: Settings, stack: AsyncExitStack) -> Containe
         fallback_max_attempts=settings.llm_fallback_max_attempts,
         total_timeout_seconds=settings.llm_total_timeout_seconds,
     )
-    agent = RagAgent(
+    reranker: Reranker | None = None
+    if settings.reranker == "local":
+        reranker = LocalOverlapReranker()
+    elif settings.reranker == "cohere":
+        cohere = CohereReranker(
+            settings.cohere_api_key.get_secret_value(),
+            model=settings.cohere_rerank_model,
+            timeout_seconds=settings.rerank_timeout_seconds,
+        )
+        stack.push_async_callback(cohere.aclose)
+        reranker = cohere
+    budget = BudgetTracker(
+        sessions,
+        daily_budget_usd=settings.daily_budget_usd,
+        alert_threshold=settings.budget_alert_threshold,
+    )
+    rag = RagAgent(
         pool,
         embedder,
         gateway,
-        budget=BudgetTracker(
-            sessions,
-            daily_budget_usd=settings.daily_budget_usd,
-            alert_threshold=settings.budget_alert_threshold,
-        ),
+        budget=budget,
         allowed_domains=frozenset(settings.allowed_link_domains),
         top_k=settings.retrieval_top_k,
         candidates=settings.retrieval_candidates,
         rrf_k=settings.rrf_k,
+        reranker=reranker,
+        embed_budget_seconds=settings.embedding_budget_seconds,
+        turn_budget_seconds=settings.turn_budget_standard_seconds,
+        retrieval_budget_seconds=settings.retrieval_budget_seconds,
     )
     sender = HttpWhatsAppSender(
         settings.whatsapp_api_base_url,
@@ -115,8 +138,33 @@ async def build_container(settings: Settings, stack: AsyncExitStack) -> Containe
         )
         stack.push_async_callback(alerts.aclose)
 
+    hitl = PendingActionStore(redis, ttl_seconds=settings.hitl_ttl_seconds)
+    executor = ToolExecutor(
+        pool=pool,
+        embedder=embedder,
+        crm=crm,
+        hitl=hitl,
+        reranker=reranker,
+        timeout_seconds=settings.tool_timeout_seconds,
+        embed_budget_seconds=settings.embedding_budget_seconds,
+        top_k=settings.retrieval_top_k,
+        candidates=settings.retrieval_candidates,
+        rrf_k=settings.rrf_k,
+    )
+    orchestrator = AgentOrchestrator(
+        rag,
+        RuleRouter(agentic_enabled=settings.agentic_llm_planner_enabled),
+        executor,
+        hitl,
+        max_tool_steps=settings.max_tool_steps,
+        hitl_ttl_seconds=settings.hitl_ttl_seconds,
+        turn_budget_standard_seconds=settings.turn_budget_standard_seconds,
+        turn_budget_agentic_seconds=settings.turn_budget_agentic_seconds,
+        llm_planner=LLMPlanner(gateway) if settings.agentic_llm_planner_enabled else None,
+        budget=budget,
+    )
     processor = MessageProcessor(
-        agent,
+        orchestrator,
         sessions,
         sender,
         crm,

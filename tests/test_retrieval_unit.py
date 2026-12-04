@@ -97,19 +97,21 @@ def _embedding_transport(
 async def test_embedding_client_retries_then_succeeds(status: int) -> None:
     seen, transport = _embedding_transport([status, status, 200])
     http = httpx.AsyncClient(transport=transport, base_url="https://emb.test")
-    client = HttpEmbeddingClient("https://emb.test", "k", "m", dims=8, client=http, sleep=no_sleep)
+    client = HttpEmbeddingClient(
+        "https://emb.test", "k", "m", dims=8, client=http, sleep=no_sleep, max_attempts=3
+    )
     assert len(await client.embed(["a", "b"])) == 2
     assert seen == [status, status, 200]
     await client.aclose()
 
 
-async def test_embedding_client_gives_up_after_3_and_never_retries_400() -> None:
+async def test_embedding_client_default_budget_is_two_attempts_and_never_retries_400() -> None:
     seen, transport = _embedding_transport([503])
     http = httpx.AsyncClient(transport=transport, base_url="https://emb.test")
     client = HttpEmbeddingClient("https://emb.test", "k", "m", dims=8, client=http, sleep=no_sleep)
     with pytest.raises(httpx.HTTPStatusError):
         await client.embed(["a"])
-    assert len(seen) == 3
+    assert len(seen) == 2  # presupuesto de latencia: 2 intentos por defecto
 
     seen400, transport400 = _embedding_transport([400])
     client400 = HttpEmbeddingClient(

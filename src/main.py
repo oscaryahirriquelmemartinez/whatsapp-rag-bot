@@ -10,6 +10,7 @@ from src.api.container import build_container, is_configured
 from src.api.webhook import Container, router
 from src.config import get_settings
 from src.observability.logging import GENERIC_CLIENT_ERROR, configure_logging, get_logger
+from src.observability.tracing import configure_tracing, shutdown_tracing
 
 logger = get_logger("whatsapp_rag_bot")
 
@@ -19,6 +20,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     configure_logging()
     settings = get_settings()
     app.state.settings = settings
+    configure_tracing(kind=settings.otel_exporter, service_name=settings.otel_service_name)
     async with AsyncExitStack() as stack:
         if app.state.container is None:
             if is_configured(settings):
@@ -33,6 +35,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             if container is not None:  # drenar antes de cerrar pool/Redis
                 await container.runner.drain(settings.shutdown_drain_seconds)
             logger.info("shutdown")
+            shutdown_tracing()
 
 
 def create_app(container: Container | None = None) -> FastAPI:
