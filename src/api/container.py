@@ -1,0 +1,129 @@
+"""Construcción de las dependencias reales de producción/desarrollo."""
+
+from contextlib import AsyncExitStack
+
+from psycopg_pool import AsyncConnectionPool
+from redis.asyncio import Redis
+
+from src.agents.budget import BudgetTracker
+from src.agents.conversation import MessageProcessor
+from src.agents.llm import AnthropicBackend, LLMGateway
+from src.agents.rag import RagAgent
+from src.api.runner import BackgroundRunner
+from src.api.webhook import Container
+from src.config import Settings
+from src.memory.session import SessionStore
+from src.retrieval.embeddings import HttpEmbeddingClient
+from src.tools.crm import (
+    CRMClient,
+    HttpCRMClient,
+    SignedWebhookAlertClient,
+    StubCRMClient,
+)
+from src.tools.whatsapp import HttpWhatsAppSender
+
+
+def is_configured(settings: Settings) -> bool:
+    return all(
+        [
+            settings.database_url,
+            settings.redis_url,
+            settings.anthropic_api_key.get_secret_value(),
+            settings.embedding_api_key.get_secret_value(),
+            settings.whatsapp_app_secret.get_secret_value(),
+            settings.whatsapp_access_token.get_secret_value(),
+        ]
+    )
+
+
+async def build_container(settings: Settings, stack: AsyncExitStack) -> Container:
+    """Abre pool, Redis y clientes HTTP; `stack` los cierra en orden inverso al apagar."""
+    pool: AsyncConnectionPool = AsyncConnectionPool(settings.database_url, open=False)
+    await pool.open(wait=True, timeout=10)
+    stack.push_async_callback(pool.close)
+
+    redis = Redis.from_url(settings.redis_url, decode_responses=True)
+    stack.push_async_callback(redis.aclose)
+
+    embedder = HttpEmbeddingClient(
+        settings.embedding_base_url,
+        settings.embedding_api_key.get_secret_value(),
+        settings.embedding_model,
+        dims=settings.embedding_dims,
+        timeout_seconds=settings.llm_timeout_seconds,
+    )
+    stack.push_async_callback(embedder.aclose)
+
+    sessions = SessionStore(
+        redis,
+        idempotency_ttl=settings.idempotency_ttl_seconds,
+        in_progress_ttl=settings.in_progress_ttl_seconds,
+        history_ttl=settings.history_ttl_seconds,
+        history_max_messages=settings.history_max_messages,
+    )
+    gateway = LLMGateway(
+        AnthropicBackend(settings.anthropic_api_key.get_secret_value()),
+        model=settings.llm_model,
+        fallback_model=settings.llm_fallback_model,
+        prices_per_mtok=settings.llm_prices_per_mtok,
+        max_tokens=settings.llm_max_tokens,
+        timeout_seconds=settings.llm_timeout_seconds,
+        effort=settings.llm_effort,
+        max_attempts=settings.llm_max_attempts,
+        fallback_max_attempts=settings.llm_fallback_max_attempts,
+        total_timeout_seconds=settings.llm_total_timeout_seconds,
+    )
+    agent = RagAgent(
+        pool,
+        embedder,
+        gateway,
+        budget=BudgetTracker(
+            sessions,
+            daily_budget_usd=settings.daily_budget_usd,
+            alert_threshold=settings.budget_alert_threshold,
+        ),
+        allowed_domains=frozenset(settings.allowed_link_domains),
+        top_k=settings.retrieval_top_k,
+        candidates=settings.retrieval_candidates,
+        rrf_k=settings.rrf_k,
+    )
+    sender = HttpWhatsAppSender(
+        settings.whatsapp_api_base_url,
+        settings.whatsapp_access_token.get_secret_value(),
+        timeout_seconds=settings.llm_timeout_seconds,
+    )
+    stack.push_async_callback(sender.aclose)
+
+    crm: CRMClient
+    if settings.crm_base_url:
+        http_crm = HttpCRMClient(
+            settings.crm_base_url,
+            settings.crm_api_token.get_secret_value(),
+            timeout_seconds=settings.llm_timeout_seconds,
+        )
+        stack.push_async_callback(http_crm.aclose)
+        crm = http_crm
+    else:
+        crm = StubCRMClient()
+
+    alerts: SignedWebhookAlertClient | None = None
+    if settings.internal_alert_webhook_url:
+        alerts = SignedWebhookAlertClient(
+            settings.internal_alert_webhook_url,
+            settings.internal_alert_secret.get_secret_value(),
+            timeout_seconds=settings.llm_timeout_seconds,
+        )
+        stack.push_async_callback(alerts.aclose)
+
+    processor = MessageProcessor(
+        agent,
+        sessions,
+        sender,
+        crm,
+        alerts=alerts,
+        user_limit=settings.rate_limit_user_per_minute,
+        tenant_limit=settings.rate_limit_tenant_per_minute,
+        max_chars=settings.max_message_chars,
+    )
+    runner = BackgroundRunner(settings.webhook_max_concurrency, settings.webhook_max_pending)
+    return Container(settings=settings, processor=processor, runner=runner)
