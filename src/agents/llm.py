@@ -4,72 +4,42 @@ import asyncio
 import random
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Literal, Protocol
 
 import anthropic
 
+# Re-exports: los errores y Protocols viven en `src.llm` (capa agnóstica de proveedor); se
+# conservan estos nombres para no romper imports existentes.
+from src.llm.base import Effort, LLMBackend, LLMCompleter, RawCompletion
+from src.llm.errors import (
+    BilledError,
+    LLMEmptyError,
+    LLMHTTPError,
+    LLMRefusalError,
+    LLMTransportError,
+    LLMUnavailableError,
+    _BilledError,
+)
 from src.observability.logging import get_logger
 from src.schemas.agent import LLMUsage
 from src.tools.http import MAX_ATTEMPTS, RETRYABLE_STATUS
 
+__all__ = [
+    "AnthropicBackend",
+    "BilledError",
+    "Effort",
+    "LLMBackend",
+    "LLMCompleter",
+    "LLMEmptyError",
+    "LLMGateway",
+    "LLMHTTPError",
+    "LLMRefusalError",
+    "LLMTransportError",
+    "LLMUnavailableError",
+    "RawCompletion",
+    "_BilledError",
+]
+
 logger = get_logger("whatsapp_rag_bot.llm")
-
-Effort = Literal["low", "medium", "high"]
-
-
-class LLMHTTPError(RuntimeError):
-    def __init__(self, status_code: int) -> None:
-        super().__init__(f"LLM HTTP {status_code}")
-        self.status_code = status_code
-
-
-class LLMTransportError(RuntimeError):
-    """Timeout o fallo de red hacia el proveedor."""
-
-
-class _BilledError(RuntimeError):
-    """Error tras una llamada que sí consumió tokens (se cobran aunque no haya texto útil)."""
-
-    def __init__(self, message: str, input_tokens: int = 0, output_tokens: int = 0) -> None:
-        super().__init__(message)
-        self.input_tokens = input_tokens
-        self.output_tokens = output_tokens
-
-
-class LLMRefusalError(_BilledError):
-    """El modelo se negó (stop_reason == "refusal")."""
-
-
-class LLMEmptyError(_BilledError):
-    """Respuesta sin texto (p. ej. `max_tokens` agotado por razonamiento)."""
-
-
-class LLMUnavailableError(RuntimeError):
-    """Fallaron el modelo principal y el de fallback."""
-
-    def __init__(self, message: str, wasted_cost_usd: float = 0.0) -> None:
-        super().__init__(message)
-        self.wasted_cost_usd = wasted_cost_usd
-
-
-@dataclass(frozen=True)
-class RawCompletion:
-    text: str
-    input_tokens: int
-    output_tokens: int
-
-
-class LLMBackend(Protocol):
-    async def complete(
-        self,
-        *,
-        model: str,
-        system: str,
-        user: str,
-        max_tokens: int,
-        timeout_seconds: float,
-        effort: Effort,
-    ) -> RawCompletion: ...
 
 
 class AnthropicBackend:
@@ -114,14 +84,6 @@ class AnthropicBackend:
                 message.usage.output_tokens,
             )
         return RawCompletion(text, message.usage.input_tokens, message.usage.output_tokens)
-
-
-class LLMCompleter(Protocol):
-    """Lo que necesitan agente, planificador y juez: LLMGateway o un doble offline."""
-
-    async def complete(
-        self, system: str, user: str, *, budget_seconds: float | None = None
-    ) -> tuple[str, LLMUsage]: ...
 
 
 @dataclass

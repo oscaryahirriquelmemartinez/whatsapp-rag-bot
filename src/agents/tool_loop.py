@@ -7,7 +7,8 @@ from typing import Literal, Protocol
 
 from pydantic import ValidationError
 
-from src.agents.llm import LLMCompleter, LLMUnavailableError, _BilledError
+from src.llm.base import LLMCompleter
+from src.llm.errors import BilledError, LLMUnavailableError
 from src.observability.logging import get_logger
 from src.schemas.agent import LLMUsage
 from src.schemas.tools import PlannerStep, RouteDecision, ToolContext, ToolName, ToolResult
@@ -104,7 +105,7 @@ class LLMPlanner:
             if exc.wasted_cost_usd > 0:  # intentos fallidos que sí se cobraron
                 state.usages.append(_wasted_usage(exc.wasted_cost_usd))
             return PlannerStep(kind="finish")
-        except _BilledError as exc:
+        except BilledError as exc:
             state.usages.append(_wasted_usage(0.0, exc.input_tokens, exc.output_tokens))
             return PlannerStep(kind="finish")
 
