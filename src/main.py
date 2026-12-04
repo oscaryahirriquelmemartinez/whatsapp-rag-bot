@@ -1,11 +1,13 @@
 """Aplicación FastAPI."""
 
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from src.api.container import build_container, is_configured
+from src.api.webhook import Container, router
 from src.config import get_settings
 from src.observability.logging import GENERIC_CLIENT_ERROR, configure_logging, get_logger
 
@@ -17,15 +19,26 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     configure_logging()
     settings = get_settings()
     app.state.settings = settings
-    logger.info("startup", extra={"app_env": settings.app_env})
-    try:
-        yield
-    finally:
-        logger.info("shutdown")
+    async with AsyncExitStack() as stack:
+        if app.state.container is None:
+            if is_configured(settings):
+                app.state.container = await build_container(settings, stack)
+            else:
+                logger.warning("webhook_disabled", extra={"reason": "configuración incompleta"})
+        logger.info("startup", extra={"app_env": settings.app_env})
+        try:
+            yield
+        finally:
+            container: Container | None = app.state.container
+            if container is not None:  # drenar antes de cerrar pool/Redis
+                await container.runner.drain(settings.shutdown_drain_seconds)
+            logger.info("shutdown")
 
 
-def create_app() -> FastAPI:
+def create_app(container: Container | None = None) -> FastAPI:
     app = FastAPI(title="whatsapp-rag-bot", lifespan=lifespan)
+    app.state.container = container
+    app.include_router(router)
 
     @app.exception_handler(Exception)
     async def _unhandled(_: Request, exc: Exception) -> JSONResponse:

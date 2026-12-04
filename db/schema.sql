@@ -3,13 +3,19 @@ CREATE EXTENSION IF NOT EXISTS vector;
 CREATE TABLE IF NOT EXISTS documents (
     id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_id   TEXT NOT NULL,
+    source_id   TEXT NOT NULL DEFAULT '',
+    content_hash TEXT NOT NULL DEFAULT '',
     title       TEXT NOT NULL,
     source_uri  TEXT,
     language    TEXT NOT NULL DEFAULT 'es' CHECK (language IN ('es', 'en')),
     metadata    JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- Migración idempotente para bases creadas antes de la Fase 1.
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS source_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS content_hash TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_documents_tenant ON documents (tenant_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_documents_tenant_source ON documents (tenant_id, source_id);
 
 CREATE TABLE IF NOT EXISTS chunks (
     id                          UUID PRIMARY KEY DEFAULT gen_random_uuid(),

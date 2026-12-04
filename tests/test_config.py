@@ -10,6 +10,10 @@ REQUIRED = {
     "CRM_API_TOKEN": "tok",
     "INTERNAL_ALERT_WEBHOOK_URL": "https://alerts.example.com/hook",
     "INTERNAL_ALERT_SECRET": "sec",
+    "WHATSAPP_APP_SECRET": "wa-secret",
+    "WHATSAPP_VERIFY_TOKEN": "wa-verify",
+    "ANTHROPIC_API_KEY": "ak",
+    "EMBEDDING_API_KEY": "ek",
 }
 
 
@@ -56,6 +60,10 @@ def test_production_fails_fast_when_all_missing() -> None:
         "crm_api_token",
         "internal_alert_webhook_url",
         "internal_alert_secret",
+        "whatsapp_app_secret",
+        "whatsapp_verify_token",
+        "anthropic_api_key",
+        "embedding_api_key",
     ):
         assert name in message
 
