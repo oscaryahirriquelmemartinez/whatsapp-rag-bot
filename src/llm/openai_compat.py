@@ -1,0 +1,263 @@
+"""Adaptador OpenAI-compatible (`POST {base_url}/chat/completions`) sobre `httpx.AsyncClient`.
+
+Sirve para OpenAI, Azure OpenAI (vía gateway compatible), OpenRouter, vLLM, Ollama, etc.
+
+- Sin reintentos internos: transporte con `retries=0`; los gobierna `LLMGateway`.
+- `timeout_seconds` explícito por petición; `max_tokens` obligatorio.
+- Respuesta validada con Pydantic v2; todo fallo de parseo/esquema -> `ProviderSchemaError`.
+- Nunca se incluyen headers, clave ni cuerpo crudo en excepciones o logs (`from None`).
+- `effort` es una pista exclusiva de Anthropic: aquí se ignora (documentado).
+"""
+
+import json
+from collections.abc import Sequence
+from typing import Any, Literal, TypeVar
+
+import httpx
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from src.llm.base import Effort, RawCompletion
+from src.llm.errors import (
+    LLMEmptyError,
+    LLMRefusalError,
+    LLMTransportError,
+    ProviderSchemaError,
+    ProviderTimeoutError,
+    http_error,
+)
+from src.llm.structured import (
+    generate_structured_via_text,
+    parse_retry_after,
+    require_limits,
+    validate_tool_calls,
+)
+from src.llm.types import StructuredResult, ToolCall, ToolCallResult, ToolSpec
+
+T = TypeVar("T", bound=BaseModel)
+
+PROVIDER = "openai_compatible"
+
+
+# --- Contrato de la respuesta (entrada EXTERNA: se ignoran campos desconocidos) ---------------
+class _Usage(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    prompt_tokens: int = Field(default=0, ge=0)
+    completion_tokens: int = Field(default=0, ge=0)
+
+
+class _Function(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    name: str
+    arguments: str
+
+
+class _ToolCall(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: str
+    type: Literal["function"] = "function"
+    function: _Function
+
+
+class _Message(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    content: str | None = None
+    refusal: str | None = None
+    tool_calls: list[_ToolCall] | None = None
+
+
+class _Choice(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    message: _Message
+    finish_reason: str | None = None
+
+
+class _ChatResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    choices: list[_Choice] = Field(min_length=1)
+    usage: _Usage = Field(default_factory=_Usage)
+
+
+class OpenAICompatibleProvider:
+    """Implementa `LLMProvider` sobre la API Chat Completions compatible con OpenAI."""
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        *,
+        client: httpx.AsyncClient | None = None,
+        max_tokens_field: Literal["max_tokens", "max_completion_tokens"] = "max_tokens",
+    ) -> None:
+        if not base_url.strip():
+            raise ValueError("base_url es obligatoria para el proveedor openai_compatible")
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        self._owns_client = client is None
+        self._client = client or httpx.AsyncClient(
+            base_url=base_url.rstrip("/"),
+            headers=headers,
+            transport=httpx.AsyncHTTPTransport(retries=0),
+            follow_redirects=False,
+        )
+        if client is not None and api_key:
+            self._headers = headers
+        else:
+            self._headers = {}
+        self._max_tokens_field = max_tokens_field
+
+    @property
+    def name(self) -> str:
+        return PROVIDER
+
+    def __repr__(self) -> str:  # nunca expone la clave ni headers
+        return "OpenAICompatibleProvider()"
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
+
+    async def __aenter__(self) -> "OpenAICompatibleProvider":
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.aclose()
+
+    async def complete(
+        self,
+        *,
+        model: str,
+        system: str,
+        user: str,
+        max_tokens: int,
+        timeout_seconds: float,
+        effort: Effort,
+    ) -> RawCompletion:
+        require_limits(max_tokens, timeout_seconds)
+        parsed = await self._chat(model, system, user, max_tokens, timeout_seconds, tools=None)
+        tokens_in, tokens_out = parsed.usage.prompt_tokens, parsed.usage.completion_tokens
+        choice = parsed.choices[0]
+        if choice.message.refusal or choice.finish_reason == "content_filter":
+            raise LLMRefusalError(f"refusal [{PROVIDER}]", tokens_in, tokens_out)
+        text = choice.message.content or ""
+        if not text.strip():
+            raise LLMEmptyError(
+                f"sin texto (finish_reason={choice.finish_reason}) [{PROVIDER}]",
+                tokens_in,
+                tokens_out,
+            )
+        return RawCompletion(text, tokens_in, tokens_out)
+
+    async def generate_structured(
+        self,
+        *,
+        model: str,
+        system: str,
+        user: str,
+        schema: type[T],
+        max_tokens: int,
+        timeout_seconds: float,
+    ) -> StructuredResult[T]:
+        return await generate_structured_via_text(
+            self,
+            PROVIDER,
+            model=model,
+            system=system,
+            user=user,
+            schema=schema,
+            max_tokens=max_tokens,
+            timeout_seconds=timeout_seconds,
+        )
+
+    async def generate_with_tools(
+        self,
+        *,
+        model: str,
+        system: str,
+        user: str,
+        tools: Sequence[ToolSpec],
+        max_tokens: int,
+        timeout_seconds: float,
+    ) -> ToolCallResult:
+        require_limits(max_tokens, timeout_seconds)
+        payload_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters,
+                },
+            }
+            for t in tools
+        ]
+        parsed = await self._chat(
+            model, system, user, max_tokens, timeout_seconds, tools=payload_tools
+        )
+        tokens_in, tokens_out = parsed.usage.prompt_tokens, parsed.usage.completion_tokens
+        message = parsed.choices[0].message
+        if message.refusal:
+            raise LLMRefusalError(f"refusal [{PROVIDER}]", tokens_in, tokens_out)
+        calls: list[ToolCall] = []
+        try:
+            for raw in message.tool_calls or []:
+                arguments = json.loads(raw.function.arguments or "{}")
+                if not isinstance(arguments, dict):
+                    raise ValueError("arguments no es un objeto")
+                calls.append(ToolCall(id=raw.id, name=raw.function.name, arguments=arguments))
+        except (ValueError, ValidationError):  # JSONDecodeError es ValueError
+            raise ProviderSchemaError(PROVIDER, tokens_in, tokens_out) from None
+        validate_tool_calls(
+            calls, tools, provider=PROVIDER, input_tokens=tokens_in, output_tokens=tokens_out
+        )
+        text = (message.content or "").strip() or None
+        if text is None and not calls:
+            raise LLMEmptyError(f"sin texto ni herramientas [{PROVIDER}]", tokens_in, tokens_out)
+        return ToolCallResult(
+            text=text, tool_calls=calls, input_tokens=tokens_in, output_tokens=tokens_out
+        )
+
+    async def _chat(
+        self,
+        model: str,
+        system: str,
+        user: str,
+        max_tokens: int,
+        timeout_seconds: float,
+        *,
+        tools: list[dict[str, Any]] | None,
+    ) -> _ChatResponse:
+        body: dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            self._max_tokens_field: max_tokens,
+        }
+        if tools:
+            body["tools"] = tools
+        try:
+            response = await self._client.post(
+                "/chat/completions",
+                json=body,
+                headers=self._headers or None,
+                timeout=httpx.Timeout(timeout_seconds),
+            )
+        except httpx.TimeoutException:
+            raise ProviderTimeoutError(PROVIDER) from None
+        except httpx.TransportError:
+            raise LLMTransportError(f"transport [{PROVIDER}]") from None
+        if response.status_code != 200:
+            retry_after = parse_retry_after(response.headers.get("retry-after"))
+            raise http_error(
+                response.status_code, provider=PROVIDER, retry_after_seconds=retry_after
+            )
+        try:
+            return _ChatResponse.model_validate_json(response.content)
+        except ValidationError:  # incluye JSON inválido
+            raise ProviderSchemaError(PROVIDER) from None

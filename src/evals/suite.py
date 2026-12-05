@@ -17,11 +17,12 @@ from src.evals.cases import EXPIRE, SuiteCase, build_suite, isolation_documents
 from src.evals.dataset import build_cases, build_documents
 from src.evals.fakes import ExtractiveGateway, LoopingPlanner
 from src.evals.judge import Judge
+from src.llm.base import LLMCompleter
 from src.memory.hitl import PendingActionStore
 from src.retrieval.embeddings import HashingEmbedder
 from src.retrieval.ingest import ingest_document
 from src.retrieval.search import hybrid_search
-from src.schemas.agent import AgentResult
+from src.schemas.agent import AgentResult, LLMUsage
 from src.schemas.retrieval import SearchRequest
 from src.tools.agent_tools import ToolExecutor
 from src.tools.crm import StubCRMClient
@@ -100,6 +101,20 @@ class _Tally:
             self.schema_errors += 1
 
 
+class _CountingCompleter:
+    """Cuenta llamadas al LLM (para verificar que el guardrail corta antes de gastar)."""
+
+    def __init__(self, inner: LLMCompleter) -> None:
+        self._inner = inner
+        self.calls = 0
+
+    async def complete(
+        self, system: str, user: str, *, budget_seconds: float | None = None
+    ) -> tuple[str, LLMUsage]:
+        self.calls += 1
+        return await self._inner.complete(system, user, budget_seconds=budget_seconds)
+
+
 async def run_suite(
     pool: AsyncConnectionPool[Any],
     redis: Redis,
@@ -108,6 +123,7 @@ async def run_suite(
     judge_name: str = "heuristic",
     prefix: str = "eval_suite",
     cases: list[SuiteCase] | None = None,
+    llm: LLMCompleter | None = None,
 ) -> SuiteReport:
     tenants = {"A": f"{prefix}_a", "B": f"{prefix}_b"}
     embedder = HashingEmbedder()
@@ -117,7 +133,9 @@ async def run_suite(
     for doc in isolation_documents(tenants["A"], tenants["B"]):
         await ingest_document(pool, embedder, doc)
 
-    gateway = ExtractiveGateway()
+    # Por defecto, LLM extractivo offline (gratis, determinista). Un gateway real se inyecta solo
+    # para comparar proveedores (`python -m src.evals --llm-provider primary|fallback`).
+    gateway = _CountingCompleter(llm or ExtractiveGateway())
     crm = StubCRMClient()
     hitl = PendingActionStore(redis, prefix=prefix, ttl_seconds=120)
 

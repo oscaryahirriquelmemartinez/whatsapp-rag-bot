@@ -38,10 +38,14 @@ class BudgetTracker:
         logger.info(
             "llm_usage",
             extra={
+                "provider": usage.provider,
                 "llm_model": usage.model,
                 "input_tokens": usage.input_tokens,
                 "output_tokens": usage.output_tokens,
                 "cost_usd": round(usage.cost_usd, 6),
+                "estimated_cost_usd": round(usage.estimated_cost_usd, 6),
+                "latency_ms": usage.latency_ms,
+                "ttft_ms": usage.ttft_ms,
                 "daily_spend_usd": round(total, 6),
                 "fallback_used": usage.fallback_used,
             },

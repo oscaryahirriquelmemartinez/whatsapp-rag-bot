@@ -1,11 +1,16 @@
 """Configuración de la aplicación leída exclusivamente desde variables de entorno."""
 
 from functools import lru_cache
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlparse
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import Field, SecretStr, StringConstraints, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+LLMProviderKind = Literal["anthropic", "openai_compatible", "mock"]
+# USD por millón de tokens: finito y >= 0 (0.0 permitido para modelos locales).
+Price = Annotated[float, Field(ge=0.0, allow_inf_nan=False)]
+ModelName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 
 
 class Settings(BaseSettings):
@@ -31,6 +36,17 @@ class Settings(BaseSettings):
     tenant_by_phone_number_id: dict[str, str] = Field(default_factory=dict)
 
     anthropic_api_key: SecretStr = SecretStr("")
+    # --- Paso 3: proveedor agnóstico -----------------------------------------------------------
+    # LLM_PROVIDER / LLM_FALLBACK_PROVIDER. "mock" está prohibido en producción.
+    llm_provider: LLMProviderKind = "anthropic"
+    llm_fallback_provider: LLMProviderKind | Literal["none"] = "anthropic"
+    # Solo para proveedores openai_compatible (primario / respaldo respectivamente).
+    llm_base_url: str = ""
+    llm_api_key: SecretStr = SecretStr("")
+    llm_fallback_base_url: str = ""
+    llm_fallback_api_key: SecretStr = SecretStr("")
+    # Fracción máxima del deadline del LLM que puede consumir el primario (resto: respaldo).
+    llm_primary_budget_fraction: float = Field(default=0.6, gt=0, le=1)
     llm_model: str = "claude-opus-5-5"
     llm_fallback_model: str = "claude-sonnet-5-5"
     llm_effort: Literal["low", "medium", "high"] = "low"
@@ -43,6 +59,10 @@ class Settings(BaseSettings):
             "claude-fable-5-2": (8.0, 40.0),
         }
     )
+    # LLM_EXTRA_PRICES_PER_MTOK: precios de modelos externos (OpenAI-compatible, Ollama...).
+    # JSON {"modelo": [entrada, salida]} en USD por millón de tokens; >= 0 (0.0 = modelo local).
+    # Se fusiona sobre la tabla base (el override gana si repite un modelo).
+    llm_extra_prices_per_mtok: dict[ModelName, tuple[Price, Price]] = Field(default_factory=dict)
 
     embedding_base_url: str = "https://api.openai.com/v1"
     embedding_api_key: SecretStr = SecretStr("")
@@ -115,10 +135,12 @@ class Settings(BaseSettings):
             "internal_alert_secret": self.internal_alert_secret.get_secret_value(),
             "whatsapp_app_secret": self.whatsapp_app_secret.get_secret_value(),
             "whatsapp_verify_token": self.whatsapp_verify_token.get_secret_value(),
-            "anthropic_api_key": self.anthropic_api_key.get_secret_value(),
             "embedding_api_key": self.embedding_api_key.get_secret_value(),
         }
+        if "mock" in self.llm_providers_in_use():
+            raise ValueError("El proveedor LLM 'mock' está prohibido en producción")
         missing = [name for name, value in values.items() if not value.strip()]
+        missing += self.missing_llm_settings()
         if missing:
             raise ValueError(f"Faltan variables obligatorias en producción: {', '.join(missing)}")
         for name in ("crm_base_url", "internal_alert_webhook_url"):
@@ -127,7 +149,60 @@ class Settings(BaseSettings):
                 raise ValueError(f"{name} debe empezar con http:// o https://")
             if any(ch.isspace() for ch in value) or not urlparse(value).hostname:
                 raise ValueError(f"{name} debe ser una URL sin espacios y con host")
+        for name, url in self._openai_urls():
+            if not url.lower().startswith("https://") or not urlparse(url).hostname:
+                raise ValueError(f"{name} debe ser una URL https:// con host en producción")
+            if any(ch.isspace() for ch in url):
+                raise ValueError(f"{name} no puede contener espacios")
         return self
+
+    @property
+    def effective_llm_prices(self) -> dict[str, tuple[float, float]]:
+        """Tabla base de precios + override de modelos externos (el override gana)."""
+        return {**self.llm_prices_per_mtok, **self.llm_extra_prices_per_mtok}
+
+    def llm_models_without_price(self, *extra_models: str) -> list[str]:
+        """Modelos configurados (o pedidos) que no tienen precio en ninguna tabla."""
+        models = [self.llm_model, *extra_models]
+        if self.llm_fallback_provider != "none" and self.llm_fallback_model:
+            models.append(self.llm_fallback_model)
+        prices = self.effective_llm_prices
+        return [m for m in dict.fromkeys(models) if m and m not in prices]
+
+    def llm_providers_in_use(self) -> set[str]:
+        used: set[str] = {self.llm_provider}
+        if self.llm_fallback_provider != "none" and self.llm_fallback_model:
+            used.add(self.llm_fallback_provider)
+        return used
+
+    def _fallback_is(self, kind: str) -> bool:
+        return bool(self.llm_fallback_model) and self.llm_fallback_provider == kind
+
+    def _openai_urls(self) -> list[tuple[str, str]]:
+        urls: list[tuple[str, str]] = []
+        if self.llm_provider == "openai_compatible":
+            urls.append(("llm_base_url", self.llm_base_url))
+        if self._fallback_is("openai_compatible"):
+            urls.append(("llm_fallback_base_url", self.llm_fallback_base_url))
+        return urls
+
+    def missing_llm_settings(self) -> list[str]:
+        """Variables de credenciales/URL que faltan según los proveedores elegidos."""
+        missing: list[str] = []
+        used = self.llm_providers_in_use()
+        if "anthropic" in used and not self.anthropic_api_key.get_secret_value().strip():
+            missing.append("anthropic_api_key")
+        if self.llm_provider == "openai_compatible":
+            if not self.llm_base_url.strip():
+                missing.append("llm_base_url")
+            if not self.llm_api_key.get_secret_value().strip():
+                missing.append("llm_api_key")
+        if self._fallback_is("openai_compatible"):
+            if not self.llm_fallback_base_url.strip():
+                missing.append("llm_fallback_base_url")
+            if not self.llm_fallback_api_key.get_secret_value().strip():
+                missing.append("llm_fallback_api_key")
+        return missing
 
     @property
     def budget_alert_usd(self) -> float:

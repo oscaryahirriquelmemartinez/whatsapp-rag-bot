@@ -263,7 +263,13 @@ class RagAgent:
                     retrieval_degraded=outcome.degraded,
                 )
             timings["llm"] = (time.perf_counter() - started) * 1000
+            llm_span.set("provider", usage.provider)
             llm_span.set("llm_model", usage.model)
+            llm_span.set("estimated_cost_usd", round(usage.estimated_cost_usd, 6))
+            if usage.latency_ms is not None:
+                llm_span.set("latency_ms_llm", usage.latency_ms)
+            if usage.ttft_ms is not None:
+                llm_span.set("ttft_ms", usage.ttft_ms)
             llm_span.set("input_tokens", usage.input_tokens)
             llm_span.set("output_tokens", usage.output_tokens)
             llm_span.set("cost_usd", round(usage.cost_usd, 6))

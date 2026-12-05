@@ -7,7 +7,6 @@ from redis.asyncio import Redis
 
 from src.agents.budget import BudgetTracker
 from src.agents.conversation import MessageProcessor
-from src.agents.llm import AnthropicBackend, LLMGateway
 from src.agents.orchestrator import AgentOrchestrator
 from src.agents.rag import RagAgent
 from src.agents.router import RuleRouter
@@ -15,6 +14,7 @@ from src.agents.tool_loop import LLMPlanner
 from src.api.runner import BackgroundRunner
 from src.api.webhook import Container
 from src.config import Settings
+from src.llm.factory import build_gateway
 from src.memory.hitl import PendingActionStore
 from src.memory.session import SessionStore
 from src.retrieval.embeddings import HttpEmbeddingClient
@@ -34,7 +34,7 @@ def is_configured(settings: Settings) -> bool:
         [
             settings.database_url,
             settings.redis_url,
-            settings.anthropic_api_key.get_secret_value(),
+            not settings.missing_llm_settings(),
             settings.embedding_api_key.get_secret_value(),
             settings.whatsapp_app_secret.get_secret_value(),
             settings.whatsapp_access_token.get_secret_value(),
@@ -68,18 +68,9 @@ async def build_container(settings: Settings, stack: AsyncExitStack) -> Containe
         history_ttl=settings.history_ttl_seconds,
         history_max_messages=settings.history_max_messages,
     )
-    gateway = LLMGateway(
-        AnthropicBackend(settings.anthropic_api_key.get_secret_value()),
-        model=settings.llm_model,
-        fallback_model=settings.llm_fallback_model,
-        prices_per_mtok=settings.llm_prices_per_mtok,
-        max_tokens=settings.llm_max_tokens,
-        timeout_seconds=settings.llm_timeout_seconds,
-        effort=settings.llm_effort,
-        max_attempts=settings.llm_max_attempts,
-        fallback_max_attempts=settings.llm_fallback_max_attempts,
-        total_timeout_seconds=settings.llm_total_timeout_seconds,
-    )
+    # Proveedor primario/respaldo según LLM_PROVIDER / LLM_FALLBACK_PROVIDER; los clientes se
+    # cierran con `stack` al apagar.
+    gateway = build_gateway(settings, stack)
     reranker: Reranker | None = None
     if settings.reranker == "local":
         reranker = LocalOverlapReranker()

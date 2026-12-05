@@ -280,8 +280,11 @@ def test_src_has_no_blocking_io_primitives() -> None:
 
 
 def test_async_clients_are_the_ones_in_use() -> None:
-    llm = (SRC / "agents" / "llm.py").read_text()
-    assert "AsyncAnthropic" in llm and "max_retries=0" in llm
+    # Paso 3: los adaptadores viven en src/llm/; ambos sin reintentos propios.
+    anthropic_adapter = (SRC / "llm" / "anthropic_provider.py").read_text()
+    assert "AsyncAnthropic" in anthropic_adapter and "max_retries=0" in anthropic_adapter
+    openai_adapter = (SRC / "llm" / "openai_compat.py").read_text()
+    assert "httpx.AsyncClient" in openai_adapter and "retries=0" in openai_adapter
     container = (SRC / "api" / "container.py").read_text()
     assert "AsyncConnectionPool" in container and "redis.asyncio" in container
 

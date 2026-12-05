@@ -11,6 +11,14 @@ class LLMUsage(BaseModel):
     output_tokens: int = Field(ge=0)
     cost_usd: float = Field(ge=0)
     fallback_used: bool = False
+    # Metadatos opcionales del proveedor (compatibles con los constructores existentes).
+    provider: str = "unknown"
+    latency_ms: float | None = Field(default=None, ge=0)
+    ttft_ms: float | None = Field(default=None, ge=0)  # None: sin streaming
+
+    @property
+    def estimated_cost_usd(self) -> float:
+        return self.cost_usd
 
 
 class AgentResult(BaseModel):

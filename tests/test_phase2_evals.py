@@ -102,18 +102,22 @@ async def test_llm_judge_parses_structured_output_and_counts_schema_errors() -> 
     assert failed.verdict == "FAIL" and bad.schema_errors == 1
 
 
-def test_cli_judge_requires_key_and_a_different_model(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_cli_judge_requires_key_and_a_different_model() -> None:
+    from contextlib import AsyncExitStack
+
     from src.config import Settings
 
     base: dict[str, Any] = {"_env_file": None}
-    with pytest.raises(SystemExit, match="ANTHROPIC_API_KEY"):
-        cli._build_judge("llm", Settings(**base))
-    same = Settings(**base, anthropic_api_key="k", judge_model="claude-opus-5-5")
-    with pytest.raises(SystemExit, match="distinto"):
-        cli._build_judge("llm", same)
-    judge, name = cli._build_judge("llm", Settings(**base, anthropic_api_key="k"))
-    assert name == "llm:claude-fable-5-2" and isinstance(judge, LLMJudge)
-    assert cli._build_judge("heuristic", Settings(**base))[1] == "heuristic"
+    # Paso 3: el juez se construye con la fábrica; el stack cierra su cliente HTTP.
+    async with AsyncExitStack() as stack:
+        with pytest.raises(SystemExit, match="ANTHROPIC_API_KEY"):
+            cli._build_judge("llm", Settings(**base), stack)
+        same = Settings(**base, anthropic_api_key="k", judge_model="claude-opus-5-5")
+        with pytest.raises(SystemExit, match="distinto"):
+            cli._build_judge("llm", same, stack)
+        judge, name = cli._build_judge("llm", Settings(**base, anthropic_api_key="k"), stack)
+        assert name == "llm:claude-fable-5-2" and isinstance(judge, LLMJudge)
+        assert cli._build_judge("heuristic", Settings(**base), stack)[1] == "heuristic"
 
 
 def test_metric_thresholds_match_the_edd_contract() -> None:
