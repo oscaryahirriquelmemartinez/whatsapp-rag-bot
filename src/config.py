@@ -8,6 +8,7 @@ from pydantic import Field, SecretStr, StringConstraints, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 LLMProviderKind = Literal["anthropic", "openai_compatible", "mock"]
+LLMRole = Literal["primary", "fallback"]
 # USD por millón de tokens: finito y >= 0 (0.0 permitido para modelos locales).
 Price = Annotated[float, Field(ge=0.0, allow_inf_nan=False)]
 ModelName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
@@ -161,17 +162,27 @@ class Settings(BaseSettings):
         """Tabla base de precios + override de modelos externos (el override gana)."""
         return {**self.llm_prices_per_mtok, **self.llm_extra_prices_per_mtok}
 
-    def llm_models_without_price(self, *extra_models: str) -> list[str]:
-        """Modelos configurados (o pedidos) que no tienen precio en ninguna tabla."""
-        models = [self.llm_model, *extra_models]
-        if self.llm_fallback_provider != "none" and self.llm_fallback_model:
+    def _fallback_configured(self) -> bool:
+        return self.llm_fallback_provider != "none" and bool(self.llm_fallback_model)
+
+    def llm_models_without_price(
+        self, *extra_models: str, role: LLMRole | None = None
+    ) -> list[str]:
+        """Modelos configurados (o pedidos) sin precio. `role=None` valida ambos roles."""
+        models: list[str] = []
+        if role != "fallback":
+            models.append(self.llm_model)
+        models.extend(extra_models)
+        if role != "primary" and self._fallback_configured():
             models.append(self.llm_fallback_model)
         prices = self.effective_llm_prices
         return [m for m in dict.fromkeys(models) if m and m not in prices]
 
-    def llm_providers_in_use(self) -> set[str]:
-        used: set[str] = {self.llm_provider}
-        if self.llm_fallback_provider != "none" and self.llm_fallback_model:
+    def llm_providers_in_use(self, role: LLMRole | None = None) -> set[str]:
+        used: set[str] = set()
+        if role != "fallback":
+            used.add(self.llm_provider)
+        if role != "primary" and self._fallback_configured():
             used.add(self.llm_fallback_provider)
         return used
 
@@ -186,18 +197,30 @@ class Settings(BaseSettings):
             urls.append(("llm_fallback_base_url", self.llm_fallback_base_url))
         return urls
 
-    def missing_llm_settings(self) -> list[str]:
-        """Variables de credenciales/URL que faltan según los proveedores elegidos."""
+    def missing_llm_settings(self, role: LLMRole | None = None) -> list[str]:
+        """Variables de credenciales/URL que faltan según los proveedores elegidos.
+
+        `role=None` valida primario y respaldo; `"primary"`/`"fallback"` solo el rol indicado
+        (con `"fallback"`, un respaldo ausente se reporta explícitamente como faltante).
+        """
         missing: list[str] = []
-        used = self.llm_providers_in_use()
-        if "anthropic" in used and not self.anthropic_api_key.get_secret_value().strip():
+        if role == "fallback":
+            if self.llm_fallback_provider == "none":
+                missing.append("llm_fallback_provider")
+            if not self.llm_fallback_model.strip():
+                missing.append("llm_fallback_model")
+            if missing:
+                return missing
+        if "anthropic" in self.llm_providers_in_use(role) and not (
+            self.anthropic_api_key.get_secret_value().strip()
+        ):
             missing.append("anthropic_api_key")
-        if self.llm_provider == "openai_compatible":
+        if role != "fallback" and self.llm_provider == "openai_compatible":
             if not self.llm_base_url.strip():
                 missing.append("llm_base_url")
             if not self.llm_api_key.get_secret_value().strip():
                 missing.append("llm_api_key")
-        if self._fallback_is("openai_compatible"):
+        if role != "primary" and self._fallback_is("openai_compatible"):
             if not self.llm_fallback_base_url.strip():
                 missing.append("llm_fallback_base_url")
             if not self.llm_fallback_api_key.get_secret_value().strip():

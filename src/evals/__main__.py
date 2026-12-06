@@ -27,9 +27,8 @@ from src.llm.factory import Role, build_gateway
 def _build_judge(kind: str, settings: Settings, stack: AsyncExitStack) -> tuple[Judge, str]:
     if kind == "heuristic":
         return HeuristicJudge(), "heuristic"
-    if settings.missing_llm_settings():
-        missing = ", ".join(settings.missing_llm_settings()).upper()
-        raise SystemExit(f"--judge llm requiere: {missing}")
+    if missing_judge := settings.missing_llm_settings(role="primary"):
+        raise SystemExit(f"--judge llm requiere: {', '.join(missing_judge).upper()}")
     if settings.judge_model == settings.llm_model:
         raise SystemExit("judge_model debe ser distinto del modelo evaluado (llm_model)")
     if settings.judge_model not in settings.effective_llm_prices:
@@ -47,10 +46,9 @@ def _build_agent_llm(
 ) -> tuple[LLMCompleter | None, str]:
     if kind == "offline":
         return None, "offline"
-    if settings.missing_llm_settings():
-        missing = ", ".join(settings.missing_llm_settings()).upper()
-        raise SystemExit(f"--llm-provider {kind} requiere: {missing}")
     role: Role = "primary" if kind == "primary" else "fallback"
+    if missing := settings.missing_llm_settings(role=role):
+        raise SystemExit(f"--llm-provider {kind} requiere: {', '.join(missing).upper()}")
     gateway = build_gateway(settings, stack, only=role)
     return gateway, kind
 
@@ -75,6 +73,8 @@ async def _main(args: argparse.Namespace) -> int:
                 judge_name=judge_name,
                 prefix=args.prefix,
                 llm=llm,
+                turn_budget_standard_seconds=settings.turn_budget_standard_seconds,
+                turn_budget_agentic_seconds=settings.turn_budget_agentic_seconds,
             )
             output = report.model_dump_json(indent=2)
             print(output)

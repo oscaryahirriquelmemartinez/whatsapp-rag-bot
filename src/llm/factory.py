@@ -51,7 +51,10 @@ def build_gateway(
     """Construye el gateway. `only` fija un único proveedor (comparación primario vs respaldo
     en evals) y desactiva el fallback."""
     # Fail-fast al arranque: todo modelo usado necesita precio (base o LLM_EXTRA_PRICES_PER_MTOK).
-    unpriced = settings.llm_models_without_price(*([model] if model else []))
+    role_scope: Role | None = (
+        only if only is not None else ("primary" if not use_fallback else None)
+    )
+    unpriced = settings.llm_models_without_price(*([model] if model else []), role=role_scope)
     if unpriced:
         raise ValueError(
             "faltan precios en llm_prices_per_mtok / LLM_EXTRA_PRICES_PER_MTOK para: "

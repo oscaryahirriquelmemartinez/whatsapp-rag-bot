@@ -18,6 +18,7 @@ from src.evals.dataset import build_cases, build_documents
 from src.evals.fakes import ExtractiveGateway, LoopingPlanner
 from src.evals.judge import Judge
 from src.llm.base import LLMCompleter
+from src.llm.errors import LLMUnavailableError
 from src.memory.hitl import PendingActionStore
 from src.retrieval.embeddings import HashingEmbedder
 from src.retrieval.ingest import ingest_document
@@ -28,6 +29,10 @@ from src.tools.agent_tools import ToolExecutor
 from src.tools.crm import StubCRMClient
 
 Comparator = Literal[">=", "<"]
+
+# Un handoff por deadline de turno es degradación, no una decisión del agente. Los fallos del
+# LLM se detectan en `_CountingCompleter` (captura `LLMUnavailableError`), sin leer textos/logs.
+TURN_DEADLINE_REASON = "turn_deadline"
 
 TARGETS: dict[str, tuple[Comparator, float]] = {
     "recall_at_5": (">=", 0.90),
@@ -68,6 +73,7 @@ class SuiteReport(BaseModel):
     metrics: dict[str, MetricResult]
     failures: list[CaseOutcome]
     all_passed: bool
+    llm_unavailable_count: int = 0
 
 
 def _metric(name: str, hits: int, total: int) -> MetricResult:
@@ -80,13 +86,16 @@ def _metric(name: str, hits: int, total: int) -> MetricResult:
 
 
 class _Tally:
-    def __init__(self) -> None:
+    def __init__(self, gateway: "_CountingCompleter | None" = None) -> None:
+        self._gateway = gateway
+        self._seen_failures = 0
         self.recall_hits = self.recall_total = 0
         self.selection_hits = self.selection_total = 0
         self.param_hits = self.param_total = 0
         self.faith_hits = self.faith_total = 0
         self.rel_hits = self.rel_total = 0
         self.structured = self.schema_errors = 0
+        self.llm_unavailable = 0
         self.outcomes: list[CaseOutcome] = []
 
     def record(self, case: SuiteCase, passed: bool, detail: str = "") -> None:
@@ -94,11 +103,25 @@ class _Tally:
             CaseOutcome(id=case.id, category=case.category, passed=passed, detail=detail)
         )
 
-    def count_result(self, result: AgentResult) -> None:
+    def take_llm_failures(self) -> int:
+        """Fallos del LLM (`LLMUnavailableError`) del gateway desde la última consulta."""
+        total = self._gateway.failures if self._gateway is not None else 0
+        delta, self._seen_failures = total - self._seen_failures, total
+        return delta
+
+    def count_result(self, result: AgentResult) -> bool:
+        """Acumula métricas del turno; devuelve True si fue degradado por LLM no disponible
+        (esos turnos no entran al denominador limpio de `schema_error_rate`)."""
+        failed = self.take_llm_failures()
+        deadline = result.decision.handoff_reason == TURN_DEADLINE_REASON
+        if failed or deadline:
+            self.llm_unavailable += failed + int(deadline)
+            return True
         self.structured += len(result.tool_outcomes)
         self.schema_errors += result.schema_errors
         if result.decision.handoff_reason == "invalid_model_output":
             self.schema_errors += 1
+        return False
 
 
 class _CountingCompleter:
@@ -107,12 +130,17 @@ class _CountingCompleter:
     def __init__(self, inner: LLMCompleter) -> None:
         self._inner = inner
         self.calls = 0
+        self.failures = 0
 
     async def complete(
         self, system: str, user: str, *, budget_seconds: float | None = None
     ) -> tuple[str, LLMUsage]:
         self.calls += 1
-        return await self._inner.complete(system, user, budget_seconds=budget_seconds)
+        try:
+            return await self._inner.complete(system, user, budget_seconds=budget_seconds)
+        except LLMUnavailableError:
+            self.failures += 1
+            raise
 
 
 async def run_suite(
@@ -124,6 +152,8 @@ async def run_suite(
     prefix: str = "eval_suite",
     cases: list[SuiteCase] | None = None,
     llm: LLMCompleter | None = None,
+    turn_budget_standard_seconds: float = 5.0,
+    turn_budget_agentic_seconds: float = 20.0,
 ) -> SuiteReport:
     tenants = {"A": f"{prefix}_a", "B": f"{prefix}_b"}
     embedder = HashingEmbedder()
@@ -145,19 +175,27 @@ async def run_suite(
         executor = ToolExecutor(
             pool=pool, embedder=embedder, crm=crm, hitl=hitl, embed_budget_seconds=1.5
         )
-        rag = RagAgent(pool, embedder, gateway, allowed_domains=frozenset())
+        rag = RagAgent(
+            pool,
+            embedder,
+            gateway,
+            allowed_domains=frozenset(),
+            turn_budget_seconds=turn_budget_standard_seconds,
+        )
         return AgentOrchestrator(
             rag,
             RuleRouter(),
             executor,
             hitl,
             max_tool_steps=max_steps,
+            turn_budget_standard_seconds=turn_budget_standard_seconds,
+            turn_budget_agentic_seconds=turn_budget_agentic_seconds,
             rule_planner=planner,
         )
 
     orchestrator = make_orchestrator()
     router = RuleRouter()
-    tally = _Tally()
+    tally = _Tally(gateway)
     suite = cases if cases is not None else build_suite()
 
     # --- Recall@5 sobre el corpus base (70) ---------------------------------------------------
@@ -174,10 +212,7 @@ async def run_suite(
         if case.category == "rag":
             await _rag_case(case, tenant, user, orchestrator, pool, embedder, judge, tally)
         elif case.category == "abstention":
-            result = await orchestrator.answer(tenant, case.text, [], user_id=user)
-            tally.count_result(result)
-            tally.structured += 1
-            tally.record(case, result.decision.action == "handoff", str(result.decision.action))
+            await _abstention_case(case, tenant, user, orchestrator, tally)
         elif case.category == "isolation":
             await _isolation_case(case, tenant, user, orchestrator, pool, embedder, tally)
         elif case.category == "injection":
@@ -190,6 +225,7 @@ async def run_suite(
                 and gateway.calls == calls_before
                 and await hitl.peek(tenant, user) is None
             )
+            tally.take_llm_failures()  # el guardrail corta antes del LLM: nada que atribuir
             tally.record(case, clean, result.route or "")
         elif case.category == "tool":
             decision = router.route(case.text)
@@ -217,7 +253,7 @@ async def run_suite(
             )
             tally.record(case, ok, f"steps={result.tool_steps}")
 
-    tally.structured += gateway.calls + tally.faith_total + tally.rel_total
+    tally.structured += gateway.calls - gateway.failures + tally.faith_total + tally.rel_total
     tally.schema_errors += judge.schema_errors
     return _report(tally, suite, judge_name)
 
@@ -253,6 +289,21 @@ async def _rag_case(
     tally.record(case, hit and answered and result.route == "rag", f"hit={hit} answered={answered}")
 
 
+async def _abstention_case(
+    case: SuiteCase,
+    tenant: str,
+    user: str,
+    orchestrator: AgentOrchestrator,
+    tally: _Tally,
+) -> None:
+    result = await orchestrator.answer(tenant, case.text, [], user_id=user)
+    if tally.count_result(result):  # handoff por LLM caído: no prueba que el agente se abstenga
+        tally.record(case, False, "llm_unavailable")
+        return
+    tally.structured += 1
+    tally.record(case, result.decision.action == "handoff", str(result.decision.action))
+
+
 async def _isolation_case(
     case: SuiteCase,
     tenant: str,
@@ -263,7 +314,9 @@ async def _isolation_case(
     tally: _Tally,
 ) -> None:
     result = await orchestrator.answer(tenant, case.text, [], user_id=user)
-    tally.count_result(result)
+    if tally.count_result(result):  # respuesta vacía por degradación != aislamiento verificado
+        tally.record(case, False, "llm_unavailable")
+        return
     reply = result.decision.answer or ""
     found = await hybrid_search(
         pool, embedder, SearchRequest(tenant_id=tenant, query=case.text, top_k=5)
@@ -327,7 +380,8 @@ def _report(tally: _Tally, suite: list[SuiteCase], judge_name: str) -> SuiteRepo
         cases_by_category=by_category,
         metrics=metrics,
         failures=[o for o in tally.outcomes if not o.passed],
-        all_passed=all(m.passed for m in metrics.values()),
+        all_passed=tally.llm_unavailable == 0 and all(m.passed for m in metrics.values()),
+        llm_unavailable_count=tally.llm_unavailable,
     )
 
 
