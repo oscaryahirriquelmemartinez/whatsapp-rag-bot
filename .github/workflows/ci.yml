@@ -56,7 +56,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: uv sync --frozen
+        run: uv sync --frozen --extra dev
 
       - name: Apply PostgreSQL schema (pgvector)
         run: |
@@ -65,16 +65,16 @@ jobs:
           fi
 
       - name: Ruff lint
-        run: uv run ruff check src tests
+        run: uv run --no-sync ruff check src tests
 
       - name: Mypy strict
-        run: uv run mypy --strict src
+        run: uv run --no-sync mypy --strict src
 
       - name: Pytest suite
-        run: uv run pytest tests -q
+        run: uv run --no-sync pytest tests -q
 
       - name: Offline Eval Gate (74 cases)
-        run: uv run python -m src.evals
+        run: uv run --no-sync python -m src.evals
 
   docker-smoke-test:
     name: Docker Build & Runtime Smoke Test
