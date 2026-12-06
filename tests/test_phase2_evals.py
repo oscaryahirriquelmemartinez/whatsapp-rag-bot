@@ -261,7 +261,12 @@ async def test_cli_runs_offline_and_exits_zero(
     pool: Any, redis: Any, prefix: str, tmp_path: Any
 ) -> None:
     out = tmp_path / "report.json"
-    env = {**os.environ, "EVAL_REDIS_URL": "redis://localhost:6379/15"}
+    eval_redis_url = (
+        os.environ.get("EVAL_REDIS_URL")
+        or os.environ.get("TEST_REDIS_URL")
+        or "redis://localhost:6379/15"
+    )
+    env = {**os.environ, "EVAL_REDIS_URL": eval_redis_url}
     env.pop("ANTHROPIC_API_KEY", None)  # offline: no hace falta ninguna clave
     completed = await asyncio.to_thread(
         subprocess.run,
