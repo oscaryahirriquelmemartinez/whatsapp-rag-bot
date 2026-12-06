@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 from fastapi import APIRouter, Query, Request, Response
@@ -25,6 +26,7 @@ class Container:
     settings: Settings
     processor: MessageProcessor
     runner: BackgroundRunner = field(default_factory=BackgroundRunner)
+    readiness_check: Callable[[], Awaitable[dict[str, bool]]] | None = None
 
 
 def compute_signature(secret: str, body: bytes) -> str:

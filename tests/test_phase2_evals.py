@@ -112,11 +112,11 @@ async def test_cli_judge_requires_key_and_a_different_model() -> None:
     async with AsyncExitStack() as stack:
         with pytest.raises(SystemExit, match="ANTHROPIC_API_KEY"):
             cli._build_judge("llm", Settings(**base), stack)
-        same = Settings(**base, anthropic_api_key="k", judge_model="claude-opus-5-5")
+        same = Settings(**base, anthropic_api_key="k", judge_model="claude-3-5-haiku-20241022")
         with pytest.raises(SystemExit, match="distinto"):
             cli._build_judge("llm", same, stack)
         judge, name = cli._build_judge("llm", Settings(**base, anthropic_api_key="k"), stack)
-        assert name == "llm:claude-fable-5-2" and isinstance(judge, LLMJudge)
+        assert name == "llm:claude-3-7-sonnet-20250219" and isinstance(judge, LLMJudge)
         assert cli._build_judge("heuristic", Settings(**base), stack)[1] == "heuristic"
 
 

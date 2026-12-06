@@ -52,6 +52,28 @@ def create_app(container: Container | None = None) -> FastAPI:
     async def healthz() -> dict[str, str]:
         return {"status": "ok"}
 
+    @app.get("/readyz")
+    async def readyz() -> JSONResponse:
+        active: Container | None = app.state.container
+        if active is None:
+            return JSONResponse(
+                status_code=503,
+                content={"status": "not_ready", "reason": "unconfigured"},
+            )
+        if active.readiness_check is None:
+            return JSONResponse(status_code=200, content={"status": "ready", "checks": {}})
+        try:
+            checks = await active.readiness_check()
+        except Exception as exc:
+            logger.warning("readiness_check_failed", extra={"error_type": type(exc).__name__})
+            return JSONResponse(
+                status_code=503,
+                content={"status": "not_ready", "reason": "check_failed"},
+            )
+        if all(checks.values()):
+            return JSONResponse(status_code=200, content={"status": "ready", "checks": checks})
+        return JSONResponse(status_code=503, content={"status": "not_ready", "checks": checks})
+
     return app
 
 

@@ -48,16 +48,18 @@ class Settings(BaseSettings):
     llm_fallback_api_key: SecretStr = SecretStr("")
     # Fracción máxima del deadline del LLM que puede consumir el primario (resto: respaldo).
     llm_primary_budget_fraction: float = Field(default=0.6, gt=0, le=1)
-    llm_model: str = "claude-opus-5-5"
-    llm_fallback_model: str = "claude-sonnet-5-5"
+    llm_model: str = "claude-3-5-haiku-20241022"
+    llm_fallback_model: str = "claude-3-7-sonnet-20250219"
     llm_effort: Literal["low", "medium", "high"] = "low"
     # USD por millón de tokens (entrada, salida) por modelo.
     llm_prices_per_mtok: dict[str, tuple[float, float]] = Field(
         default_factory=lambda: {
-            "claude-opus-5-5": (4.0, 20.0),
-            "claude-sonnet-5-5": (2.0, 10.0),
-            "claude-haiku-5-5": (0.1, 0.5),
-            "claude-fable-5-2": (8.0, 40.0),
+            "claude-3-5-haiku-20241022": (0.8, 4.0),
+            "claude-3-7-sonnet-20250219": (3.0, 15.0),
+            "gpt-4.1-mini": (0.4, 1.6),
+            "gpt-4.1": (2.0, 8.0),
+            "gemini-2.5-flash": (0.15, 0.6),
+            "gemini-2.5-pro": (1.25, 10.0),
         }
     )
     # LLM_EXTRA_PRICES_PER_MTOK: precios de modelos externos (OpenAI-compatible, Ollama...).
@@ -96,7 +98,7 @@ class Settings(BaseSettings):
     otel_service_name: str = "whatsapp-rag-bot"
 
     # --- Fase 2: evaluación ------------------------------------------------------------------
-    judge_model: str = "claude-fable-5-2"
+    judge_model: str = "claude-3-7-sonnet-20250219"
 
     retrieval_top_k: int = Field(default=5, ge=1, le=20)
     retrieval_candidates: int = Field(default=20, ge=1, le=100)
@@ -106,6 +108,7 @@ class Settings(BaseSettings):
     webhook_max_concurrency: int = Field(default=8, ge=1, le=64)
     webhook_max_pending: int = Field(default=200, ge=1)
     shutdown_drain_seconds: float = Field(default=20.0, ge=0)
+    readiness_timeout_seconds: float = Field(default=2.0, gt=0, le=10)
     in_progress_ttl_seconds: int = Field(default=120, ge=1)
     llm_total_timeout_seconds: float = Field(default=20.0, gt=0, le=120)
     llm_fallback_max_attempts: int = Field(default=1, ge=1, le=3)

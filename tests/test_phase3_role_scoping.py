@@ -96,7 +96,8 @@ async def test_cli_judge_llm_does_not_depend_on_fallback_credentials() -> None:
     assert s.missing_llm_settings()  # el respaldo está incompleto...
     async with AsyncExitStack() as stack:
         judge, name = cli._build_judge("llm", s, stack)
-    assert isinstance(judge, LLMJudge) and name == "llm:claude-fable-5-2"  # ...y no estorba
+    # ...y no estorba
+    assert isinstance(judge, LLMJudge) and name == "llm:claude-3-7-sonnet-20250219"
 
 
 async def test_cli_agent_llm_fallback_runs_without_anthropic_key() -> None:

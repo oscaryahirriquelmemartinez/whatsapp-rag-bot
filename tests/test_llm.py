@@ -122,7 +122,7 @@ def _message(stop_reason: str = "end_turn", text: str = "ok") -> dict[str, objec
         "id": "msg_1",
         "type": "message",
         "role": "assistant",
-        "model": "claude-opus-5-5",
+        "model": "claude-3-5-haiku-20241022",
         "content": [{"type": "text", "text": text}] if text else [],
         "stop_reason": stop_reason,
         "stop_sequence": None,
@@ -132,7 +132,7 @@ def _message(stop_reason: str = "end_turn", text: str = "ok") -> dict[str, objec
 
 async def _call(backend: AnthropicBackend) -> RawCompletion:
     return await backend.complete(
-        model="claude-opus-5-5",
+        model="claude-3-5-haiku-20241022",
         system="s",
         user="u",
         max_tokens=100,

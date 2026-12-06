@@ -23,7 +23,11 @@ PROD: dict[str, Any] = {
     "whatsapp_verify_token": "v",
     "embedding_api_key": "e",
 }
-PRICES = {"claude-opus-5-5": (4.0, 20.0), "claude-sonnet-5-5": (2.0, 10.0), "gpt-x": (1.0, 2.0)}
+PRICES = {
+    "claude-3-5-haiku-20241022": (4.0, 20.0),
+    "claude-3-7-sonnet-20250219": (2.0, 10.0),
+    "gpt-x": (1.0, 2.0),
+}
 
 
 def settings(**kwargs: Any) -> Settings:
@@ -43,7 +47,9 @@ async def test_cross_provider_fallback_from_environment(monkeypatch: pytest.Monk
     monkeypatch.setenv("LLM_FALLBACK_MODEL", "gpt-x")
     monkeypatch.setenv("LLM_FALLBACK_BASE_URL", "https://llm.test/v1")
     monkeypatch.setenv("LLM_FALLBACK_API_KEY", "fb-secret")
-    monkeypatch.setenv("LLM_PRICES_PER_MTOK", '{"claude-opus-5-5": [4, 20], "gpt-x": [1, 2]}')
+    monkeypatch.setenv(
+        "LLM_PRICES_PER_MTOK", '{"claude-3-5-haiku-20241022": [4, 20], "gpt-x": [1, 2]}'
+    )
     s = settings(anthropic_api_key="k")
     async with AsyncExitStack() as stack:
         gw = build_gateway(s, stack)
@@ -57,7 +63,7 @@ async def test_cross_provider_fallback_from_environment(monkeypatch: pytest.Monk
 async def test_only_selects_a_single_provider_without_fallback() -> None:
     s = settings(
         llm_provider="mock",
-        llm_model="claude-opus-5-5",
+        llm_model="claude-3-5-haiku-20241022",
         llm_fallback_provider="openai_compatible",
         llm_fallback_model="gpt-x",
         llm_fallback_base_url="https://llm.test/v1",
@@ -159,7 +165,7 @@ async def test_extra_prices_from_env_enable_an_external_fallback_model(
     monkeypatch.setenv("LLM_EXTRA_PRICES_PER_MTOK", '{"gpt-4.1-mini": [0.4, 1.6]}')
     s = settings(**OPENAI_FALLBACK)
     assert s.llm_extra_prices_per_mtok == {"gpt-4.1-mini": (0.4, 1.6)}
-    assert s.effective_llm_prices["claude-opus-5-5"] == (4.0, 20.0)  # la base se conserva
+    assert s.effective_llm_prices["claude-3-5-haiku-20241022"] == (0.8, 4.0)  # la base se conserva
     async with AsyncExitStack() as stack:
         gw = build_gateway(s, stack)
         assert gw._fallback == "gpt-4.1-mini"  # noqa: SLF001
@@ -180,8 +186,8 @@ async def test_local_model_can_cost_zero() -> None:
 
 
 def test_extra_prices_override_the_base_table() -> None:
-    s = settings(llm_extra_prices_per_mtok={"claude-opus-5-5": [1.0, 2.0]})
-    assert s.effective_llm_prices["claude-opus-5-5"] == (1.0, 2.0)
+    s = settings(llm_extra_prices_per_mtok={"claude-3-5-haiku-20241022": [1.0, 2.0]})
+    assert s.effective_llm_prices["claude-3-5-haiku-20241022"] == (1.0, 2.0)
 
 
 @pytest.mark.parametrize(

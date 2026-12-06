@@ -1,0 +1,115 @@
+name: CI & Eval Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-and-eval:
+    name: Lint, Typecheck, Tests & Eval Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: whatsapp_rag
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d whatsapp_rag"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/whatsapp_rag
+      REDIS_URL: redis://127.0.0.1:6379/0
+      EVAL_REDIS_URL: redis://127.0.0.1:6379/15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Apply PostgreSQL schema (pgvector)
+        run: |
+          if [ -f db/schema.sql ]; then
+            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/schema.sql
+          fi
+
+      - name: Ruff lint
+        run: uv run ruff check src tests
+
+      - name: Mypy strict
+        run: uv run mypy --strict src
+
+      - name: Pytest suite
+        run: uv run pytest tests -q
+
+      - name: Offline Eval Gate (74 cases)
+        run: uv run python -m src.evals
+
+  docker-smoke-test:
+    name: Docker Build & Runtime Smoke Test
+    needs: verify-and-eval
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build production image
+        run: docker build -t whatsapp-rag-bot:ci .
+
+      - name: Verify non-root runtime user
+        run: |
+          UID_OUT="$(docker run --rm --entrypoint id whatsapp-rag-bot:ci -u)"
+          echo "Container UID: $UID_OUT"
+          test "$UID_OUT" != "0"
+
+      - name: Smoke test /healthz (200), /readyz (503) and SIGTERM drain
+        run: |
+          docker run -d --name ragbot-smoke -p 8080:8080 -e PORT=8080 whatsapp-rag-bot:ci
+          trap 'docker logs ragbot-smoke || true; docker rm -f ragbot-smoke >/dev/null 2>&1 || true' EXIT
+
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8080/healthz | grep -q '"ok"'; then
+              break
+            fi
+            sleep 0.5
+          done
+
+          HEALTH_CODE="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/healthz)"
+          READY_CODE="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/readyz)"
+          echo "healthz=$HEALTH_CODE readyz=$READY_CODE"
+          test "$HEALTH_CODE" = "200"
+          test "$READY_CODE" = "503"
+
+          docker stop --time=8 ragbot-smoke

@@ -46,7 +46,7 @@ def message(content: list[dict[str, Any]], stop_reason: str = "end_turn") -> dic
         "id": "msg_1",
         "type": "message",
         "role": "assistant",
-        "model": "claude-opus-5-5",
+        "model": "claude-3-5-haiku-20241022",
         "content": content,
         "stop_reason": stop_reason,
         "stop_sequence": None,
@@ -61,7 +61,7 @@ def error(status: int, **headers: str) -> Handler:
 
 async def call(p: AnthropicProvider) -> Any:
     return await p.complete(
-        model="claude-opus-5-5",
+        model="claude-3-5-haiku-20241022",
         system="s",
         user="u",
         max_tokens=64,

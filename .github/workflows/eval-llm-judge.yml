@@ -1,0 +1,85 @@
+name: Release Eval Gate (LLM-as-a-Judge)
+
+on:
+  workflow_dispatch:
+    inputs:
+      llm_provider:
+        description: "Proveedor del agente a evaluar"
+        type: choice
+        default: "offline"
+        options:
+          - offline
+          - primary
+          - fallback
+
+permissions:
+  contents: read
+
+jobs:
+  llm-judge-eval:
+    name: Eval Gate with LLM Judge
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: whatsapp_rag
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d whatsapp_rag"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/whatsapp_rag
+      EVAL_REDIS_URL: redis://127.0.0.1:6379/15
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      LLM_FALLBACK_PROVIDER: openai_compatible
+      LLM_FALLBACK_MODEL: gpt-4.1-mini
+      LLM_FALLBACK_BASE_URL: https://api.openai.com/v1
+      LLM_FALLBACK_API_KEY: ${{ secrets.LLM_FALLBACK_API_KEY }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Apply PostgreSQL schema (pgvector)
+        run: |
+          if [ -f db/schema.sql ]; then
+            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/schema.sql
+          fi
+
+      - name: Run Eval Gate (--judge llm)
+        run: |
+          uv run python -m src.evals \
+            --judge llm \
+            --llm-provider "${{ inputs.llm_provider }}" \
+            --json-out eval-report.json
+
+      - name: Upload eval report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-report-${{ inputs.llm_provider }}
+          path: eval-report.json

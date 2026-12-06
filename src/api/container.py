@@ -1,5 +1,7 @@
 """Construcción de las dependencias reales de producción/desarrollo."""
 
+import asyncio
+import inspect
 from contextlib import AsyncExitStack
 
 from psycopg_pool import AsyncConnectionPool
@@ -164,5 +166,36 @@ async def build_container(settings: Settings, stack: AsyncExitStack) -> Containe
         tenant_limit=settings.rate_limit_tenant_per_minute,
         max_chars=settings.max_message_chars,
     )
+    async def check_ready() -> dict[str, bool]:
+        timeout = settings.readiness_timeout_seconds
+
+        async def _check_postgres() -> bool:
+            try:
+                async with asyncio.timeout(timeout):
+                    async with pool.connection(timeout=timeout) as conn:
+                        async with conn.cursor() as cur:
+                            await cur.execute("SELECT 1")
+                            row = await cur.fetchone()
+                            return bool(row and row[0] == 1)
+            except Exception:
+                return False
+
+        async def _check_redis() -> bool:
+            try:
+                async with asyncio.timeout(timeout):
+                    result = redis.ping()
+                    pong = await result if inspect.isawaitable(result) else result
+                    return bool(pong)
+            except Exception:
+                return False
+
+        pg_ok, redis_ok = await asyncio.gather(_check_postgres(), _check_redis())
+        return {"postgres": pg_ok, "redis": redis_ok}
+
     runner = BackgroundRunner(settings.webhook_max_concurrency, settings.webhook_max_pending)
-    return Container(settings=settings, processor=processor, runner=runner)
+    return Container(
+        settings=settings,
+        processor=processor,
+        runner=runner,
+        readiness_check=check_ready,
+    )
