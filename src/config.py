@@ -9,6 +9,21 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 LLMProviderKind = Literal["anthropic", "openai_compatible", "mock"]
 LLMRole = Literal["primary", "fallback"]
+# LLM_TIER: perfil de arranque. "auto" decide por credenciales y APP_ENV (ver `resolve_llm_tier`).
+LLMTier = Literal["auto", "paid", "google_free", "ollama"]
+# "explicit": auto respeta la configuración manual (LLM_PROVIDER explícito o sin perfil aplicable).
+ResolvedLLMTier = Literal["paid", "google_free", "ollama", "explicit"]
+FORBIDDEN_TIERS_IN_PRODUCTION: frozenset[str] = frozenset({"google_free", "ollama"})
+
+# Perfil google_free: endpoint OpenAI-compatible de Gemini (capa gratuita; nunca en producción).
+GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+GEMINI_AGENT_MODEL = "gemini-2.5-flash"
+GEMINI_JUDGE_MODEL = "gemini-2.5-pro"
+# Perfil ollama: servidor local OpenAI-compatible (solo local/development en modo auto).
+OLLAMA_OPENAI_BASE_URL = "http://127.0.0.1:11434/v1"
+OLLAMA_DEFAULT_MODEL = "qwen2.5:7b"
+# Ollama ignora la autenticación; marcador documentado por Ollama (no es un secreto).
+OLLAMA_PLACEHOLDER_API_KEY = "ollama"
 # USD por millón de tokens: finito y >= 0 (0.0 permitido para modelos locales).
 Price = Annotated[float, Field(ge=0.0, allow_inf_nan=False)]
 ModelName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
@@ -37,6 +52,10 @@ class Settings(BaseSettings):
     tenant_by_phone_number_id: dict[str, str] = Field(default_factory=dict)
 
     anthropic_api_key: SecretStr = SecretStr("")
+    # --- Perfil LLM al arrancar (LLM_TIER) -----------------------------------------------------
+    # "google_free" y "ollama" están prohibidos en producción (fail-fast).
+    llm_tier: LLMTier = "auto"
+    gemini_api_key: SecretStr = SecretStr("")
     # --- Paso 3: proveedor agnóstico -----------------------------------------------------------
     # LLM_PROVIDER / LLM_FALLBACK_PROVIDER. "mock" está prohibido en producción.
     llm_provider: LLMProviderKind = "anthropic"
@@ -99,6 +118,12 @@ class Settings(BaseSettings):
 
     # --- Fase 2: evaluación ------------------------------------------------------------------
     judge_model: str = "claude-3-7-sonnet-20250219"
+    # Juez desacoplado: "inherit" reutiliza LLM_PROVIDER/LLM_BASE_URL/LLM_API_KEY del agente.
+    judge_provider: LLMProviderKind | Literal["inherit"] = "inherit"
+    judge_base_url: str = ""
+    judge_api_key: SecretStr = SecretStr("")
+    # Techo de salida del juez (modelos razonadores truncan con 512).
+    judge_max_tokens: int = Field(default=1536, ge=256, le=8192)
 
     retrieval_top_k: int = Field(default=5, ge=1, le=20)
     retrieval_candidates: int = Field(default=20, ge=1, le=100)
@@ -127,9 +152,20 @@ class Settings(BaseSettings):
     budget_alert_threshold: float = Field(default=0.8, gt=0, le=1)
 
     @model_validator(mode="after")
+    def _validate_llm_tier(self) -> "Settings":
+        if self.llm_tier == "google_free" and not self.gemini_api_key.get_secret_value().strip():
+            raise ValueError("LLM_TIER=google_free requiere GEMINI_API_KEY")
+        return self
+
+    @model_validator(mode="after")
     def _require_production_settings(self) -> "Settings":
         if self.app_env != "production":
             return self
+        # REGLA DURA: en producción solo perfiles comerciales (sin capa gratuita, local ni mock).
+        if self.llm_tier in FORBIDDEN_TIERS_IN_PRODUCTION:
+            raise ValueError(f"LLM_TIER '{self.llm_tier}' está prohibido en producción")
+        if self.judge_provider == "mock":
+            raise ValueError("El proveedor 'mock' del juez está prohibido en producción")
         values: dict[str, str] = {
             "database_url": self.database_url,
             "redis_url": self.redis_url,
@@ -198,7 +234,43 @@ class Settings(BaseSettings):
             urls.append(("llm_base_url", self.llm_base_url))
         if self._fallback_is("openai_compatible"):
             urls.append(("llm_fallback_base_url", self.llm_fallback_base_url))
+        if self.judge_provider == "openai_compatible":
+            urls.append(("judge_base_url", self.judge_base_url))
         return urls
+
+    def has_paid_llm_credentials(self) -> bool:
+        """Credenciales comerciales explícitas: Anthropic, o openai_compatible con URL + clave."""
+        if self.anthropic_api_key.get_secret_value().strip():
+            return True
+        return (
+            self.llm_provider == "openai_compatible"
+            and bool(self.llm_base_url.strip())
+            and bool(self.llm_api_key.get_secret_value().strip())
+        )
+
+    def resolve_llm_tier(self) -> ResolvedLLMTier:
+        """Perfil efectivo. Con `LLM_TIER=auto` la prioridad es:
+
+        a) `paid` si hay credenciales comerciales explícitas;
+        b) `explicit` si el usuario fijó `LLM_PROVIDER` (se respeta su configuración manual);
+        c) `google_free` si `APP_ENV != production` y hay `GEMINI_API_KEY`;
+        d) `ollama` si `APP_ENV` es local/development y no hay ninguna clave cloud;
+        e) `explicit` en otro caso (la validación normal reporta lo que falte).
+        """
+        if self.llm_tier != "auto":
+            return self.llm_tier
+        if self.has_paid_llm_credentials():
+            return "paid"
+        if "llm_provider" in self.model_fields_set:
+            return "explicit"
+        has_gemini = bool(self.gemini_api_key.get_secret_value().strip())
+        if self.app_env != "production" and has_gemini:
+            return "google_free"
+        cloud_keys = (self.llm_api_key, self.llm_fallback_api_key, self.gemini_api_key)
+        no_cloud_keys = not any(k.get_secret_value().strip() for k in cloud_keys)
+        if self.app_env in ("local", "development") and no_cloud_keys:
+            return "ollama"
+        return "explicit"
 
     def missing_llm_settings(self, role: LLMRole | None = None) -> list[str]:
         """Variables de credenciales/URL que faltan según los proveedores elegidos.

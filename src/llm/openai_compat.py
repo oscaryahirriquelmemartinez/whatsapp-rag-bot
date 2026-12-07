@@ -7,6 +7,9 @@ Sirve para OpenAI, Azure OpenAI (vía gateway compatible), OpenRouter, vLLM, Oll
 - Respuesta validada con Pydantic v2; todo fallo de parseo/esquema -> `ProviderSchemaError`.
 - Nunca se incluyen headers, clave ni cuerpo crudo en excepciones o logs (`from None`).
 - `effort` es una pista exclusiva de Anthropic: aquí se ignora (documentado).
+- `generate_structured` envía `response_format={"type": "json_object"}` (modo JSON) además de la
+  instrucción con el JSON Schema; la validación estricta sigue siendo Pydantic v2. Los servidores
+  que ignoran campos desconocidos siguen funcionando igual.
 """
 
 import json
@@ -26,9 +29,10 @@ from src.llm.errors import (
     http_error,
 )
 from src.llm.structured import (
-    generate_structured_via_text,
     parse_retry_after,
+    parse_structured,
     require_limits,
+    structured_system_prompt,
     validate_tool_calls,
 )
 from src.llm.types import StructuredResult, ToolCall, ToolCallResult, ToolSpec
@@ -36,6 +40,7 @@ from src.llm.types import StructuredResult, ToolCall, ToolCallResult, ToolSpec
 T = TypeVar("T", bound=BaseModel)
 
 PROVIDER = "openai_compatible"
+JSON_OBJECT_FORMAT: dict[str, str] = {"type": "json_object"}
 
 
 # --- Contrato de la respuesta (entrada EXTERNA: se ignoran campos desconocidos) ---------------
@@ -139,6 +144,10 @@ class OpenAICompatibleProvider:
     ) -> RawCompletion:
         require_limits(max_tokens, timeout_seconds)
         parsed = await self._chat(model, system, user, max_tokens, timeout_seconds, tools=None)
+        return self._to_completion(parsed)
+
+    @staticmethod
+    def _to_completion(parsed: _ChatResponse) -> RawCompletion:
         tokens_in, tokens_out = parsed.usage.prompt_tokens, parsed.usage.completion_tokens
         choice = parsed.choices[0]
         if choice.message.refusal or choice.finish_reason == "content_filter":
@@ -162,16 +171,17 @@ class OpenAICompatibleProvider:
         max_tokens: int,
         timeout_seconds: float,
     ) -> StructuredResult[T]:
-        return await generate_structured_via_text(
-            self,
-            PROVIDER,
-            model=model,
-            system=system,
-            user=user,
-            schema=schema,
-            max_tokens=max_tokens,
-            timeout_seconds=timeout_seconds,
+        require_limits(max_tokens, timeout_seconds)
+        parsed = await self._chat(
+            model,
+            structured_system_prompt(system, schema),
+            user,
+            max_tokens,
+            timeout_seconds,
+            tools=None,
+            response_format=JSON_OBJECT_FORMAT,
         )
+        return parse_structured(self._to_completion(parsed), schema, PROVIDER)
 
     async def generate_with_tools(
         self,
@@ -230,6 +240,7 @@ class OpenAICompatibleProvider:
         timeout_seconds: float,
         *,
         tools: list[dict[str, Any]] | None,
+        response_format: dict[str, str] | None = None,
     ) -> _ChatResponse:
         body: dict[str, Any] = {
             "model": model,
@@ -241,6 +252,8 @@ class OpenAICompatibleProvider:
         }
         if tools:
             body["tools"] = tools
+        if response_format is not None:
+            body["response_format"] = response_format
         try:
             response = await self._client.post(
                 "/chat/completions",
