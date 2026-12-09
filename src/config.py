@@ -1,10 +1,12 @@
 """Configuración de la aplicación leída exclusivamente desde variables de entorno."""
 
+import ipaddress
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Annotated, Literal
 from urllib.parse import urlparse
 
-from pydantic import Field, SecretStr, StringConstraints, model_validator
+from pydantic import Field, PrivateAttr, SecretStr, StringConstraints, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 LLMProviderKind = Literal["anthropic", "openai_compatible", "mock"]
@@ -12,13 +14,22 @@ LLMRole = Literal["primary", "fallback"]
 # LLM_TIER: perfil de arranque. "auto" decide por credenciales y APP_ENV (ver `resolve_llm_tier`).
 LLMTier = Literal["auto", "paid", "google_free", "ollama"]
 # "explicit": auto respeta la configuración manual (LLM_PROVIDER explícito o sin perfil aplicable).
-ResolvedLLMTier = Literal["paid", "google_free", "ollama", "explicit"]
+ResolvedLLMTier = Literal["paid", "google_free", "groq_free", "ollama", "explicit"]
 FORBIDDEN_TIERS_IN_PRODUCTION: frozenset[str] = frozenset({"google_free", "ollama"})
+FREE_TIERS: frozenset[str] = frozenset({"google_free"})
 
-# Perfil google_free: endpoint OpenAI-compatible de Gemini (capa gratuita; nunca en producción).
+# Paid: OpenAI y Anthropic.
+OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
+OPENAI_DEFAULT_MODEL = "gpt-4.1-mini"
+ANTHROPIC_DEFAULT_MODEL = "claude-3-5-haiku-latest"
+# Perfil google_free: endpoint OpenAI-compatible de Gemini (capa gratuita; en producción solo con
+# ALLOW_FREE_TIER_IN_PRODUCTION=true).
 GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
-GEMINI_AGENT_MODEL = "gemini-2.5-flash"
-GEMINI_JUDGE_MODEL = "gemini-2.5-pro"
+GEMINI_AGENT_MODEL = "gemini-3-flash-preview"
+GEMINI_JUDGE_MODEL = "gemini-3.5-flash"
+# Free Cloud: Groq (OpenAI-compatible).
+GROQ_OPENAI_BASE_URL = "https://api.groq.com/openai/v1"
+GROQ_DEFAULT_MODEL = "openai/gpt-oss-120b"
 # Perfil ollama: servidor local OpenAI-compatible (solo local/development en modo auto).
 OLLAMA_OPENAI_BASE_URL = "http://127.0.0.1:11434/v1"
 OLLAMA_DEFAULT_MODEL = "qwen2.5:7b"
@@ -27,6 +38,46 @@ OLLAMA_PLACEHOLDER_API_KEY = "ollama"
 # USD por millón de tokens: finito y >= 0 (0.0 permitido para modelos locales).
 Price = Annotated[float, Field(ge=0.0, allow_inf_nan=False)]
 ModelName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+
+ChainProvider = Literal["openai", "anthropic", "google", "groq", "ollama"]
+ChainTier = Literal["paid", "free_cloud", "local"]
+_CHAIN_TIER_LABEL: dict[ChainProvider, ResolvedLLMTier] = {
+    "openai": "paid",
+    "anthropic": "paid",
+    "google": "google_free",
+    "groq": "groq_free",
+    "ollama": "ollama",
+}
+
+
+@dataclass(frozen=True)
+class LLMChainLink:
+    """Eslabón de la cadena ordenada Día 0 (`LLM_TIER=auto`). Sin secretos en `repr`."""
+
+    provider: ChainProvider
+    kind: Literal["anthropic", "openai_compatible"]
+    tier: ChainTier
+    model: str
+    base_url: str = ""
+    api_key: SecretStr = SecretStr("")
+
+    @property
+    def resolved_tier(self) -> ResolvedLLMTier:
+        return _CHAIN_TIER_LABEL[self.provider]
+
+
+def is_loopback_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _has(secret: SecretStr) -> bool:
+    return bool(secret.get_secret_value().strip())
 
 
 class Settings(BaseSettings):
@@ -52,8 +103,24 @@ class Settings(BaseSettings):
     tenant_by_phone_number_id: dict[str, str] = Field(default_factory=dict)
 
     anthropic_api_key: SecretStr = SecretStr("")
+    anthropic_model: str = ANTHROPIC_DEFAULT_MODEL
+    # --- Cadena Día 0 (LLM_TIER=auto): Paid -> Free Cloud -> Local -----------------------------
+    openai_api_key: SecretStr = SecretStr("")
+    openai_base_url: str = OPENAI_DEFAULT_BASE_URL
+    openai_model: str = OPENAI_DEFAULT_MODEL
+    groq_api_key: SecretStr = SecretStr("")
+    groq_model: str = GROQ_DEFAULT_MODEL
+    ollama_base_url: str = ""  # vacío = http://127.0.0.1:11434/v1 (solo local/development)
+    # TLS con el almacén de certificados del sistema (truststore); nunca verify=False.
+    llm_use_system_truststore: bool = True
+    # MVP inicial: permite Google AI Studio / Groq en producción (mock y loopback siguen vetados).
+    allow_free_tier_in_production: bool = False
+    # Resiliencia de la cadena: presupuesto mínimo para saltar de eslabón y cooldown por proveedor.
+    llm_min_fallback_budget_seconds: float = Field(default=1.5, ge=0, le=30)
+    llm_provider_cooldown_seconds: float = Field(default=60.0, ge=0, le=3600)
+    llm_circuit_failure_threshold: int = Field(default=3, ge=1, le=20)
     # --- Perfil LLM al arrancar (LLM_TIER) -----------------------------------------------------
-    # "google_free" y "ollama" están prohibidos en producción (fail-fast).
+    # "ollama" está prohibido en producción; "google_free" solo con ALLOW_FREE_TIER_IN_PRODUCTION.
     llm_tier: LLMTier = "auto"
     gemini_api_key: SecretStr = SecretStr("")
     # --- Paso 3: proveedor agnóstico -----------------------------------------------------------
@@ -79,6 +146,13 @@ class Settings(BaseSettings):
             "gpt-4.1": (2.0, 8.0),
             "gemini-2.5-flash": (0.15, 0.6),
             "gemini-2.5-pro": (1.25, 10.0),
+            "claude-3-5-haiku-latest": (0.8, 4.0),
+            # Free Cloud / Local: costo cero (capa gratuita o inferencia propia).
+            "gemini-3-flash-preview": (0.0, 0.0),
+            "gemini-3.5-flash": (0.0, 0.0),
+            "gemini-3.5-flash-lite": (0.0, 0.0),
+            "openai/gpt-oss-120b": (0.0, 0.0),
+            "qwen2.5:7b": (0.0, 0.0),
         }
     )
     # LLM_EXTRA_PRICES_PER_MTOK: precios de modelos externos (OpenAI-compatible, Ollama...).
@@ -151,6 +225,9 @@ class Settings(BaseSettings):
     daily_budget_usd: float = Field(default=10.0, gt=0)
     budget_alert_threshold: float = Field(default=0.8, gt=0, le=1)
 
+    # Marcado por `apply_llm_profile` cuando el gateway debe usar la cadena ordenada completa.
+    _auto_chain: bool = PrivateAttr(default=False)
+
     @model_validator(mode="after")
     def _validate_llm_tier(self) -> "Settings":
         if self.llm_tier == "google_free" and not self.gemini_api_key.get_secret_value().strip():
@@ -161,8 +238,12 @@ class Settings(BaseSettings):
     def _require_production_settings(self) -> "Settings":
         if self.app_env != "production":
             return self
-        # REGLA DURA: en producción solo perfiles comerciales (sin capa gratuita, local ni mock).
-        if self.llm_tier in FORBIDDEN_TIERS_IN_PRODUCTION:
+        # REGLA DURA: en producción solo perfiles comerciales (sin local ni mock); la capa
+        # gratuita solo con ALLOW_FREE_TIER_IN_PRODUCTION=true (MVP inicial).
+        forbidden = FORBIDDEN_TIERS_IN_PRODUCTION
+        if self.allow_free_tier_in_production:
+            forbidden = forbidden - FREE_TIERS
+        if self.llm_tier in forbidden:
             raise ValueError(f"LLM_TIER '{self.llm_tier}' está prohibido en producción")
         if self.judge_provider == "mock":
             raise ValueError("El proveedor 'mock' del juez está prohibido en producción")
@@ -180,7 +261,15 @@ class Settings(BaseSettings):
         if "mock" in self.llm_providers_in_use():
             raise ValueError("El proveedor LLM 'mock' está prohibido en producción")
         missing = [name for name, value in values.items() if not value.strip()]
-        missing += self.missing_llm_settings()
+        if self.uses_auto_chain():
+            missing += self._missing_production_chain()
+        elif self.llm_tier == "google_free":
+            # Perfil explícito (solo con ALLOW_FREE_TIER_IN_PRODUCTION): `apply_llm_profile`
+            # usa GEMINI_API_KEY (ya exigida por `_validate_llm_tier`); solo se valida el respaldo.
+            if "llm_fallback_provider" in self.model_fields_set:
+                missing += self.missing_llm_settings(role="fallback")
+        else:
+            missing += self.missing_llm_settings()
         if missing:
             raise ValueError(f"Faltan variables obligatorias en producción: {', '.join(missing)}")
         for name in ("crm_base_url", "internal_alert_webhook_url"):
@@ -194,7 +283,107 @@ class Settings(BaseSettings):
                 raise ValueError(f"{name} debe ser una URL https:// con host en producción")
             if any(ch.isspace() for ch in url):
                 raise ValueError(f"{name} no puede contener espacios")
+            if is_loopback_url(url):
+                raise ValueError(f"{name} no puede apuntar a loopback en producción")
         return self
+
+    def _missing_production_chain(self) -> list[str]:
+        """Producción con cadena auto: al menos un proveedor Paid salvo
+        ALLOW_FREE_TIER_IN_PRODUCTION (y entonces al menos uno Free Cloud)."""
+        links = self.llm_chain_links()
+        if any(link.tier == "paid" for link in links):
+            return []
+        if self.allow_free_tier_in_production:
+            if links:
+                return []
+            return ["openai_api_key o anthropic_api_key (o gemini_api_key / groq_api_key)"]
+        return ["openai_api_key o anthropic_api_key (proveedor Paid obligatorio)"]
+
+    @property
+    def auto_chain_applied(self) -> bool:
+        """True solo en la copia devuelta por `apply_llm_profile` con cadena auto."""
+        return bool(getattr(self, "_auto_chain", False))
+
+    def uses_auto_chain(self) -> bool:
+        """`LLM_TIER=auto` sin `LLM_PROVIDER`/`LLM_FALLBACK_PROVIDER` manuales: la cadena ordenada
+        Día 0 decide los proveedores. Tras `apply_llm_profile` lo indica el marcador privado."""
+        if self.auto_chain_applied:
+            return True
+        manual = {"llm_provider", "llm_fallback_provider"} & self.model_fields_set
+        return self.llm_tier == "auto" and not manual
+
+    def llm_chain_links(self) -> list[LLMChainLink]:
+        """Cadena ordenada (solo proveedores con credenciales presentes):
+
+        1) Paid: OpenAI -> Anthropic.
+        2) Free Cloud: Google AI Studio -> Groq (en producción solo con
+           ALLOW_FREE_TIER_IN_PRODUCTION=true).
+        3) Local: Ollama solo en local/development (o con OLLAMA_BASE_URL explícito); nunca en
+           staging/production.
+
+        Un `LLM_MODEL` explícito sustituye el modelo del primer eslabón.
+        """
+        links: list[LLMChainLink] = []
+        if _has(self.openai_api_key):
+            links.append(
+                LLMChainLink(
+                    "openai",
+                    "openai_compatible",
+                    "paid",
+                    self.openai_model,
+                    self.openai_base_url,
+                    self.openai_api_key,
+                )
+            )
+        if _has(self.anthropic_api_key):
+            links.append(
+                LLMChainLink(
+                    "anthropic",
+                    "anthropic",
+                    "paid",
+                    self.anthropic_model,
+                    api_key=self.anthropic_api_key,
+                )
+            )
+        if self.app_env != "production" or self.allow_free_tier_in_production:
+            if _has(self.gemini_api_key):
+                links.append(
+                    LLMChainLink(
+                        "google",
+                        "openai_compatible",
+                        "free_cloud",
+                        GEMINI_AGENT_MODEL,
+                        GEMINI_OPENAI_BASE_URL,
+                        self.gemini_api_key,
+                    )
+                )
+            if _has(self.groq_api_key):
+                links.append(
+                    LLMChainLink(
+                        "groq",
+                        "openai_compatible",
+                        "free_cloud",
+                        self.groq_model,
+                        GROQ_OPENAI_BASE_URL,
+                        self.groq_api_key,
+                    )
+                )
+        local_env = self.app_env in ("local", "development")
+        never_local = self.app_env in ("staging", "production")
+        if not never_local and (local_env or self.ollama_base_url.strip()):
+            links.append(
+                LLMChainLink(
+                    "ollama",
+                    "openai_compatible",
+                    "local",
+                    OLLAMA_DEFAULT_MODEL,
+                    self.ollama_base_url.strip() or OLLAMA_OPENAI_BASE_URL,
+                    SecretStr(OLLAMA_PLACEHOLDER_API_KEY),
+                )
+            )
+        if links and "llm_model" in self.model_fields_set and self.llm_model.strip():
+            links[0] = replace(links[0], model=self.llm_model.strip())
+        return links
 
     @property
     def effective_llm_prices(self) -> dict[str, tuple[float, float]]:
@@ -239,8 +428,9 @@ class Settings(BaseSettings):
         return urls
 
     def has_paid_llm_credentials(self) -> bool:
-        """Credenciales comerciales explícitas: Anthropic, o openai_compatible con URL + clave."""
-        if self.anthropic_api_key.get_secret_value().strip():
+        """Credenciales comerciales explícitas: OpenAI, Anthropic, o openai_compatible con URL +
+        clave."""
+        if _has(self.anthropic_api_key) or _has(self.openai_api_key):
             return True
         return (
             self.llm_provider == "openai_compatible"
@@ -249,7 +439,9 @@ class Settings(BaseSettings):
         )
 
     def resolve_llm_tier(self) -> ResolvedLLMTier:
-        """Perfil efectivo. Con `LLM_TIER=auto` la prioridad es:
+        """Perfil efectivo. Con `LLM_TIER=auto` y cadena Día 0 (sin `LLM_PROVIDER` manual) es el
+        perfil del PRIMER eslabón de `llm_chain_links()` (`explicit` si la cadena está vacía).
+        Con `LLM_TIER=auto` y configuración manual la prioridad es:
 
         a) `paid` si hay credenciales comerciales explícitas;
         b) `explicit` si el usuario fijó `LLM_PROVIDER` (se respeta su configuración manual);
@@ -259,6 +451,9 @@ class Settings(BaseSettings):
         """
         if self.llm_tier != "auto":
             return self.llm_tier
+        if self.uses_auto_chain():
+            links = self.llm_chain_links()
+            return links[0].resolved_tier if links else "explicit"
         if self.has_paid_llm_credentials():
             return "paid"
         if "llm_provider" in self.model_fields_set:

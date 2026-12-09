@@ -182,7 +182,9 @@ async def test_timeout_and_transport_errors() -> None:
     p, _ = provider(down)
     with pytest.raises(LLMTransportError) as transport:
         await call(p)
-    assert str(transport.value) == "transport [openai_compatible]"
+    # Solo el nombre sanitizado de la causa: nunca su texto ("refused"), URL ni cabeceras.
+    assert str(transport.value) == "transport [openai_compatible] cause=ConnectError"
+    assert transport.value.__cause__ is None
 
 
 async def test_redirects_are_not_followed() -> None:

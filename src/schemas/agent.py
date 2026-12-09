@@ -11,6 +11,7 @@ class LLMUsage(BaseModel):
     output_tokens: int = Field(ge=0)
     cost_usd: float = Field(ge=0)
     fallback_used: bool = False
+    fallback_hops: int = Field(default=0, ge=0)  # eslabones fallidos antes del que respondió
     # Metadatos opcionales del proveedor (compatibles con los constructores existentes).
     provider: str = "unknown"
     latency_ms: float | None = Field(default=None, ge=0)

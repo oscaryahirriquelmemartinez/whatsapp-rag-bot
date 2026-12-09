@@ -18,6 +18,7 @@ dependencies = [
     "opentelemetry-exporter-otlp-proto-http",
     "tzdata",
     "anthropic",
+    "truststore>=0.10.5",
 ]
 
 [project.optional-dependencies]
