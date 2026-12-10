@@ -3,6 +3,8 @@
 Usa PostgreSQL y Redis locales, embeddings hash, LLM extractivo y CRM stub: cero llamadas de pago.
 """
 
+import asyncio
+import math
 from typing import Any, Literal
 
 from psycopg_pool import AsyncConnectionPool
@@ -154,7 +156,10 @@ async def run_suite(
     llm: LLMCompleter | None = None,
     turn_budget_standard_seconds: float = 5.0,
     turn_budget_agentic_seconds: float = 20.0,
+    case_delay_seconds: float = 0.0,
 ) -> SuiteReport:
+    if not math.isfinite(case_delay_seconds) or case_delay_seconds < 0:
+        raise ValueError("case_delay_seconds debe ser finito y >= 0")
     tenants = {"A": f"{prefix}_a", "B": f"{prefix}_b"}
     embedder = HashingEmbedder()
     for tenant in tenants.values():
@@ -207,6 +212,8 @@ async def run_suite(
         tally.recall_hits += int(any(c.source_id == base.expected_source_id for c in found))
 
     for index, case in enumerate(suite):
+        if index and case_delay_seconds:  # respeta cuotas RPM (p. ej. tier gratuito)
+            await asyncio.sleep(case_delay_seconds)
         tenant = tenants[case.tenant]
         user = f"+52155{index:07d}"
         if case.category == "rag":

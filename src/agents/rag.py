@@ -274,6 +274,9 @@ class RagAgent:
             llm_span.set("output_tokens", usage.output_tokens)
             llm_span.set("cost_usd", round(usage.cost_usd, 6))
             llm_span.set("fallback_used", usage.fallback_used)
+            llm_span.set("provider_used", usage.provider)
+            llm_span.set("model_used", usage.model)
+            llm_span.set("fallback_hops", usage.fallback_hops)
             llm_span.set("streaming", False)
             llm_span.set("generation_ms", round(timings["llm"], 1))  # sin streaming: no hay TTFT
         if self._budget is not None:

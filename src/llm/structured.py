@@ -14,7 +14,7 @@ from typing import TypeVar
 
 from pydantic import BaseModel, ValidationError
 
-from src.llm.base import LLMBackend
+from src.llm.base import LLMBackend, RawCompletion
 from src.llm.errors import ProviderSchemaError
 from src.llm.types import StructuredResult, ToolCall, ToolSpec
 
@@ -38,6 +38,26 @@ def extract_json_object(text: str) -> str | None:
     return text[start : end + 1] if start != -1 and end > start else None
 
 
+def structured_system_prompt(system: str, schema: type[BaseModel]) -> str:
+    """System prompt + instrucción con el JSON Schema del contrato (común a todo proveedor)."""
+    contract = json.dumps(schema.model_json_schema(), ensure_ascii=False)
+    return system + STRUCTURED_INSTRUCTION.format(schema=contract)
+
+
+def parse_structured(raw: RawCompletion, schema: type[T], provider: str) -> StructuredResult[T]:
+    """Valida el texto con Pydantic v2; cualquier fallo -> `ProviderSchemaError` con tokens."""
+    candidate = extract_json_object(raw.text)
+    if candidate is None:
+        raise ProviderSchemaError(provider, raw.input_tokens, raw.output_tokens)
+    try:
+        value = schema.model_validate_json(candidate)
+    except ValidationError:
+        raise ProviderSchemaError(provider, raw.input_tokens, raw.output_tokens) from None
+    return StructuredResult[T](
+        value=value, input_tokens=raw.input_tokens, output_tokens=raw.output_tokens
+    )
+
+
 async def generate_structured_via_text(
     backend: LLMBackend,
     provider: str,
@@ -50,25 +70,15 @@ async def generate_structured_via_text(
     timeout_seconds: float,
 ) -> StructuredResult[T]:
     require_limits(max_tokens, timeout_seconds)
-    contract = json.dumps(schema.model_json_schema(), ensure_ascii=False)
     raw = await backend.complete(
         model=model,
-        system=system + STRUCTURED_INSTRUCTION.format(schema=contract),
+        system=structured_system_prompt(system, schema),
         user=user,
         max_tokens=max_tokens,
         timeout_seconds=timeout_seconds,
         effort="low",
     )
-    candidate = extract_json_object(raw.text)
-    if candidate is None:
-        raise ProviderSchemaError(provider, raw.input_tokens, raw.output_tokens)
-    try:
-        value = schema.model_validate_json(candidate)
-    except ValidationError:
-        raise ProviderSchemaError(provider, raw.input_tokens, raw.output_tokens) from None
-    return StructuredResult[T](
-        value=value, input_tokens=raw.input_tokens, output_tokens=raw.output_tokens
-    )
+    return parse_structured(raw, schema, provider)
 
 
 def validate_tool_calls(

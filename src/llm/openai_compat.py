@@ -7,9 +7,18 @@ Sirve para OpenAI, Azure OpenAI (vía gateway compatible), OpenRouter, vLLM, Oll
 - Respuesta validada con Pydantic v2; todo fallo de parseo/esquema -> `ProviderSchemaError`.
 - Nunca se incluyen headers, clave ni cuerpo crudo en excepciones o logs (`from None`).
 - `effort` es una pista exclusiva de Anthropic: aquí se ignora (documentado).
+- `generate_structured` envía `response_format={"type": "json_object"}` (modo JSON) además de la
+  instrucción con el JSON Schema; la validación estricta sigue siendo Pydantic v2. Los servidores
+  que ignoran campos desconocidos siguen funcionando igual.
+- TLS: con `use_system_truststore=True` (LLM_USE_SYSTEM_TRUSTSTORE) se valida contra el almacén
+  de certificados del sistema vía `truststore`; si no está instalado se usa `verify=True`
+  (bundle de certifi). Nunca se desactiva la verificación TLS.
+- Los fallos de transporte incluyen el NOMBRE de la excepción de httpx (p. ej. `ConnectError`)
+  en el mensaje y en el log estructurado: nunca su texto, URL ni cabeceras.
 """
 
 import json
+import ssl
 from collections.abc import Sequence
 from typing import Any, Literal, TypeVar
 
@@ -26,16 +35,36 @@ from src.llm.errors import (
     http_error,
 )
 from src.llm.structured import (
-    generate_structured_via_text,
     parse_retry_after,
+    parse_structured,
     require_limits,
+    structured_system_prompt,
     validate_tool_calls,
 )
 from src.llm.types import StructuredResult, ToolCall, ToolCallResult, ToolSpec
+from src.observability.logging import get_logger
 
 T = TypeVar("T", bound=BaseModel)
 
 PROVIDER = "openai_compatible"
+JSON_OBJECT_FORMAT: dict[str, str] = {"type": "json_object"}
+
+logger = get_logger("whatsapp_rag_bot.llm")
+
+
+def build_ssl_verify(use_system_truststore: bool) -> ssl.SSLContext | bool:
+    """Contexto TLS del transporte: almacén del sistema (`truststore`) o `True` (certifi).
+
+    Nunca devuelve `False`: la verificación de certificados siempre queda activa.
+    """
+    if not use_system_truststore:
+        return True
+    try:
+        import truststore
+    except ImportError:
+        logger.info("llm_truststore_unavailable", extra={"tls_verify": "certifi"})
+        return True
+    return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 
 
 # --- Contrato de la respuesta (entrada EXTERNA: se ignoran campos desconocidos) ---------------
@@ -44,6 +73,15 @@ class _Usage(BaseModel):
 
     prompt_tokens: int = Field(default=0, ge=0)
     completion_tokens: int = Field(default=0, ge=0)
+    total_tokens: int = Field(default=0, ge=0)
+
+    def tokens(self, has_text: bool) -> tuple[int, int]:
+        """(entrada, salida). Algunos servidores (p. ej. Gemini en modo OpenAI) reportan
+        `completion_tokens=0` aunque devuelven texto: se usa `total - prompt` como respaldo."""
+        output = self.completion_tokens
+        if output == 0 and has_text and self.total_tokens > self.prompt_tokens:
+            output = self.total_tokens - self.prompt_tokens
+        return self.prompt_tokens, output
 
 
 class _Function(BaseModel):
@@ -93,15 +131,21 @@ class OpenAICompatibleProvider:
         *,
         client: httpx.AsyncClient | None = None,
         max_tokens_field: Literal["max_tokens", "max_completion_tokens"] = "max_tokens",
+        provider_name: str = PROVIDER,
+        use_system_truststore: bool = True,
     ) -> None:
+        """`provider_name`: etiqueta para logs/trazas/cooldown (openai, google, groq, ollama...)."""
         if not base_url.strip():
             raise ValueError("base_url es obligatoria para el proveedor openai_compatible")
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        self._name = provider_name or PROVIDER
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(
             base_url=base_url.rstrip("/"),
             headers=headers,
-            transport=httpx.AsyncHTTPTransport(retries=0),
+            transport=httpx.AsyncHTTPTransport(
+                retries=0, verify=build_ssl_verify(use_system_truststore)
+            ),
             follow_redirects=False,
         )
         if client is not None and api_key:
@@ -112,7 +156,7 @@ class OpenAICompatibleProvider:
 
     @property
     def name(self) -> str:
-        return PROVIDER
+        return self._name
 
     def __repr__(self) -> str:  # nunca expone la clave ni headers
         return "OpenAICompatibleProvider()"
@@ -139,8 +183,12 @@ class OpenAICompatibleProvider:
     ) -> RawCompletion:
         require_limits(max_tokens, timeout_seconds)
         parsed = await self._chat(model, system, user, max_tokens, timeout_seconds, tools=None)
-        tokens_in, tokens_out = parsed.usage.prompt_tokens, parsed.usage.completion_tokens
+        return self._to_completion(parsed)
+
+    @staticmethod
+    def _to_completion(parsed: _ChatResponse) -> RawCompletion:
         choice = parsed.choices[0]
+        tokens_in, tokens_out = parsed.usage.tokens(bool((choice.message.content or "").strip()))
         if choice.message.refusal or choice.finish_reason == "content_filter":
             raise LLMRefusalError(f"refusal [{PROVIDER}]", tokens_in, tokens_out)
         text = choice.message.content or ""
@@ -162,16 +210,17 @@ class OpenAICompatibleProvider:
         max_tokens: int,
         timeout_seconds: float,
     ) -> StructuredResult[T]:
-        return await generate_structured_via_text(
-            self,
-            PROVIDER,
-            model=model,
-            system=system,
-            user=user,
-            schema=schema,
-            max_tokens=max_tokens,
-            timeout_seconds=timeout_seconds,
+        require_limits(max_tokens, timeout_seconds)
+        parsed = await self._chat(
+            model,
+            structured_system_prompt(system, schema),
+            user,
+            max_tokens,
+            timeout_seconds,
+            tools=None,
+            response_format=JSON_OBJECT_FORMAT,
         )
+        return parse_structured(self._to_completion(parsed), schema, PROVIDER)
 
     async def generate_with_tools(
         self,
@@ -198,8 +247,9 @@ class OpenAICompatibleProvider:
         parsed = await self._chat(
             model, system, user, max_tokens, timeout_seconds, tools=payload_tools
         )
-        tokens_in, tokens_out = parsed.usage.prompt_tokens, parsed.usage.completion_tokens
         message = parsed.choices[0].message
+        has_output = bool((message.content or "").strip()) or bool(message.tool_calls)
+        tokens_in, tokens_out = parsed.usage.tokens(has_output)
         if message.refusal:
             raise LLMRefusalError(f"refusal [{PROVIDER}]", tokens_in, tokens_out)
         calls: list[ToolCall] = []
@@ -230,6 +280,7 @@ class OpenAICompatibleProvider:
         timeout_seconds: float,
         *,
         tools: list[dict[str, Any]] | None,
+        response_format: dict[str, str] | None = None,
     ) -> _ChatResponse:
         body: dict[str, Any] = {
             "model": model,
@@ -241,6 +292,8 @@ class OpenAICompatibleProvider:
         }
         if tools:
             body["tools"] = tools
+        if response_format is not None:
+            body["response_format"] = response_format
         try:
             response = await self._client.post(
                 "/chat/completions",
@@ -250,8 +303,13 @@ class OpenAICompatibleProvider:
             )
         except httpx.TimeoutException:
             raise ProviderTimeoutError(PROVIDER) from None
-        except httpx.TransportError:
-            raise LLMTransportError(f"transport [{PROVIDER}]") from None
+        except httpx.TransportError as exc:
+            # Solo el nombre de la clase: el texto de httpx puede incluir URL/host del proveedor.
+            cause = type(exc).__name__
+            logger.warning(
+                "llm_transport_error", extra={"provider": self._name, "error_type": cause}
+            )
+            raise LLMTransportError(f"transport [{PROVIDER}] cause={cause}") from None
         if response.status_code != 200:
             retry_after = parse_retry_after(response.headers.get("retry-after"))
             raise http_error(

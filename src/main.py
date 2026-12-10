@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 from src.api.container import build_container, is_configured
 from src.api.webhook import Container, router
 from src.config import get_settings
+from src.llm.factory import apply_llm_profile
 from src.observability.logging import GENERIC_CLIENT_ERROR, configure_logging, get_logger
 from src.observability.tracing import configure_tracing, shutdown_tracing
 
@@ -18,7 +19,7 @@ logger = get_logger("whatsapp_rag_bot")
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     configure_logging()
-    settings = get_settings()
+    settings = apply_llm_profile(get_settings())  # LLM_TIER resuelto una vez al arrancar
     app.state.settings = settings
     configure_tracing(kind=settings.otel_exporter, service_name=settings.otel_service_name)
     async with AsyncExitStack() as stack:
@@ -27,7 +28,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 app.state.container = await build_container(settings, stack)
             else:
                 logger.warning("webhook_disabled", extra={"reason": "configuración incompleta"})
-        logger.info("startup", extra={"app_env": settings.app_env})
+        logger.info(
+            "startup",
+            extra={
+                "app_env": settings.app_env,
+                "llm_tier": settings.llm_tier,
+                "llm_provider": settings.llm_provider,
+            },
+        )
         try:
             yield
         finally:
