@@ -6,8 +6,11 @@
 - Cada cliente creado se registra en el `AsyncExitStack` para cerrarse al apagar (sin fugas).
 - `apply_llm_profile`: aplica `LLM_TIER` (paid / google_free / ollama) una vez, al arrancar.
 - `build_fallback_chain`: cadena ordenada Día 0 de `LLM_TIER=auto`
-  (OpenAI -> Anthropic -> Google AI Studio -> Groq -> Ollama), solo con credenciales presentes.
+  (OpenAI -> Anthropic -> Groq -> Google AI Studio -> Ollama), solo con credenciales presentes.
 - `build_judge_gateway`: juez con `JUDGE_*` (o heredando del agente con `JUDGE_PROVIDER=inherit`).
+- Juez gratuito por defecto (familia distinta al evaluado): primario Groq (`openai/gpt-oss-120b`)
+  -> `qwen/qwen3.8-27b` en Groq; primario Google -> `openai/gpt-oss-120b` en Groq si hay
+  `GROQ_API_KEY`, si no se exige `JUDGE_*` explícito.
 """
 
 from contextlib import AsyncExitStack
@@ -18,8 +21,10 @@ from pydantic import SecretStr
 from src.agents.llm import LLMGateway, LLMTarget
 from src.config import (
     GEMINI_AGENT_MODEL,
-    GEMINI_JUDGE_MODEL,
     GEMINI_OPENAI_BASE_URL,
+    GROQ_DEFAULT_MODEL,
+    GROQ_JUDGE_MODEL,
+    GROQ_OPENAI_BASE_URL,
     OLLAMA_DEFAULT_MODEL,
     OLLAMA_OPENAI_BASE_URL,
     OLLAMA_PLACEHOLDER_API_KEY,
@@ -81,6 +86,31 @@ def _chain_role_update(link: LLMChainLink, role: Role) -> dict[str, Any]:
     return update
 
 
+_JUDGE_FIELDS = frozenset({"judge_model", "judge_provider", "judge_base_url", "judge_api_key"})
+
+
+def _free_judge_update(settings: Settings, head: str) -> dict[str, Any]:
+    """Juez gratuito por defecto según el primario Free Cloud (nunca `gemini-3.5-flash`).
+
+    - Groq (`openai/gpt-oss-120b`): `qwen/qwen3.8-27b` heredando el endpoint Groq del agente.
+    - Google: `openai/gpt-oss-120b` en Groq (juez desacoplado) si hay `GROQ_API_KEY`; si no,
+      no se fija nada y `missing_judge_settings` exige `JUDGE_*` explícito.
+    Cualquier `JUDGE_*` explícito se respeta.
+    """
+    if _JUDGE_FIELDS & settings.model_fields_set:
+        return {}
+    if head == "groq":
+        return {"judge_model": GROQ_JUDGE_MODEL}
+    if head == "google" and settings.groq_api_key.get_secret_value().strip():
+        return {
+            "judge_provider": "openai_compatible",
+            "judge_model": GROQ_DEFAULT_MODEL,
+            "judge_base_url": GROQ_OPENAI_BASE_URL,
+            "judge_api_key": settings.groq_api_key,
+        }
+    return {}
+
+
 def _apply_auto_chain(settings: Settings) -> Settings:
     """`LLM_TIER=auto` sin configuración manual: primario/respaldo = 2 primeros eslabones (para
     `missing_llm_settings`, evals `--only` y el juez) y el gateway usa la cadena completa."""
@@ -93,8 +123,7 @@ def _apply_auto_chain(settings: Settings) -> Settings:
         update |= _chain_role_update(links[1], "fallback")
     else:
         update["llm_fallback_provider"] = "none"
-    if head.provider == "google" and "judge_model" not in settings.model_fields_set:
-        update["judge_model"] = GEMINI_JUDGE_MODEL
+    update |= _free_judge_update(settings, head.provider)
     prices = settings.effective_llm_prices
     local_unpriced = {link.model: (0.0, 0.0) for link in links if link.tier == "local"}
     local_unpriced = {m: p for m, p in local_unpriced.items() if m not in prices}
@@ -131,8 +160,7 @@ def apply_llm_profile(settings: Settings) -> Settings:
         }
         if "llm_model" not in explicit:
             update["llm_model"] = GEMINI_AGENT_MODEL
-        if "judge_model" not in explicit:
-            update["judge_model"] = GEMINI_JUDGE_MODEL
+        update |= _free_judge_update(settings, "google")
     elif tier == "ollama":
         model = settings.llm_model if "llm_model" in explicit else OLLAMA_DEFAULT_MODEL
         update = {
@@ -178,7 +206,18 @@ def judge_settings(settings: Settings) -> Settings:
     return settings.model_copy(update=update)
 
 
+def _needs_explicit_judge(settings: Settings) -> bool:
+    """Primario Google sin juez gratuito por defecto (sin GROQ_API_KEY): exige `JUDGE_*`."""
+    return (
+        settings.llm_tier == "google_free"
+        and settings.judge_provider == "inherit"
+        and not (_JUDGE_FIELDS & settings.model_fields_set)
+    )
+
+
 def missing_judge_settings(settings: Settings) -> list[str]:
+    if _needs_explicit_judge(settings):
+        return ["judge_model"]
     if settings.judge_provider == "inherit":
         return settings.missing_llm_settings(role="primary")
     missing = judge_settings(settings).missing_llm_settings(role="primary")

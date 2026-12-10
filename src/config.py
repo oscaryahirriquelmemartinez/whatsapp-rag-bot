@@ -26,10 +26,11 @@ ANTHROPIC_DEFAULT_MODEL = "claude-3-5-haiku-latest"
 # ALLOW_FREE_TIER_IN_PRODUCTION=true).
 GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 GEMINI_AGENT_MODEL = "gemini-3-flash-preview"
-GEMINI_JUDGE_MODEL = "gemini-3.5-flash"
 # Free Cloud: Groq (OpenAI-compatible).
 GROQ_OPENAI_BASE_URL = "https://api.groq.com/openai/v1"
 GROQ_DEFAULT_MODEL = "openai/gpt-oss-120b"
+# Juez gratuito por defecto con primario Groq: familia distinta (Qwen) al evaluado (gpt-oss).
+GROQ_JUDGE_MODEL = "qwen/qwen3.8-27b"
 # Perfil ollama: servidor local OpenAI-compatible (solo local/development en modo auto).
 OLLAMA_OPENAI_BASE_URL = "http://127.0.0.1:11434/v1"
 OLLAMA_DEFAULT_MODEL = "qwen2.5:7b"
@@ -152,6 +153,7 @@ class Settings(BaseSettings):
             "gemini-3.5-flash": (0.0, 0.0),
             "gemini-3.5-flash-lite": (0.0, 0.0),
             "openai/gpt-oss-120b": (0.0, 0.0),
+            "qwen/qwen3.8-27b": (0.0, 0.0),
             "qwen2.5:7b": (0.0, 0.0),
         }
     )
@@ -316,7 +318,7 @@ class Settings(BaseSettings):
         """Cadena ordenada (solo proveedores con credenciales presentes):
 
         1) Paid: OpenAI -> Anthropic.
-        2) Free Cloud: Google AI Studio -> Groq (en producción solo con
+        2) Free Cloud: Groq -> Google AI Studio (en producción solo con
            ALLOW_FREE_TIER_IN_PRODUCTION=true).
         3) Local: Ollama solo en local/development (o con OLLAMA_BASE_URL explícito); nunca en
            staging/production.
@@ -346,17 +348,6 @@ class Settings(BaseSettings):
                 )
             )
         if self.app_env != "production" or self.allow_free_tier_in_production:
-            if _has(self.gemini_api_key):
-                links.append(
-                    LLMChainLink(
-                        "google",
-                        "openai_compatible",
-                        "free_cloud",
-                        GEMINI_AGENT_MODEL,
-                        GEMINI_OPENAI_BASE_URL,
-                        self.gemini_api_key,
-                    )
-                )
             if _has(self.groq_api_key):
                 links.append(
                     LLMChainLink(
@@ -366,6 +357,17 @@ class Settings(BaseSettings):
                         self.groq_model,
                         GROQ_OPENAI_BASE_URL,
                         self.groq_api_key,
+                    )
+                )
+            if _has(self.gemini_api_key):
+                links.append(
+                    LLMChainLink(
+                        "google",
+                        "openai_compatible",
+                        "free_cloud",
+                        GEMINI_AGENT_MODEL,
+                        GEMINI_OPENAI_BASE_URL,
+                        self.gemini_api_key,
                     )
                 )
         local_env = self.app_env in ("local", "development")

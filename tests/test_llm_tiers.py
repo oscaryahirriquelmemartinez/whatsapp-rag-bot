@@ -102,7 +102,10 @@ async def test_local_with_gemini_key_resolves_google_free(monkeypatch: pytest.Mo
     assert s.llm_tier == "google_free" and s.llm_provider == "openai_compatible"
     assert s.llm_base_url == GEMINI_OPENAI_BASE_URL
     assert s.llm_api_key.get_secret_value() == GEMINI_KEY
-    assert (s.llm_model, s.judge_model) == ("gemini-3-flash-preview", "gemini-3.5-flash")
+    assert s.llm_model == "gemini-3-flash-preview"
+    # gemini-3.5-flash ya no es el juez por defecto: sin GROQ_API_KEY se exige JUDGE_* explícito.
+    assert s.judge_model != "gemini-3.5-flash" and s.judge_provider == "inherit"
+    assert missing_judge_settings(s) == ["judge_model"]
     # Cadena Día 0 en local: Google -> Ollama (sin Groq por falta de GROQ_API_KEY).
     assert s.llm_fallback_provider == "openai_compatible"
     assert s.llm_fallback_base_url == OLLAMA_OPENAI_BASE_URL
@@ -361,13 +364,13 @@ ALL_KEYS: dict[str, Any] = {
 FULL_CHAIN = [
     ("openai", "gpt-4.1-mini"),
     ("anthropic", "claude-3-5-haiku-latest"),
-    ("google", "gemini-3-flash-preview"),
     ("groq", "openai/gpt-oss-120b"),
+    ("google", "gemini-3-flash-preview"),
     ("ollama", "qwen2.5:7b"),
 ]
 
 
-async def test_full_chain_openai_anthropic_google_groq_ollama_in_order() -> None:
+async def test_full_chain_openai_anthropic_groq_google_ollama_in_order() -> None:
     s = apply_llm_profile(settings(app_env="local", **ALL_KEYS))
     assert s.llm_tier == "paid" and s.llm_provider == "openai_compatible"
     assert (s.llm_base_url, s.llm_model) == ("https://api.openai.com/v1", "gpt-4.1-mini")
@@ -376,8 +379,8 @@ async def test_full_chain_openai_anthropic_google_groq_ollama_in_order() -> None
     links = build_fallback_chain(s)
     assert [(link.provider, link.model) for link in links] == FULL_CHAIN
     assert [link.base_url for link in links][2:] == [
-        GEMINI_OPENAI_BASE_URL,
         GROQ_OPENAI_BASE_URL,
+        GEMINI_OPENAI_BASE_URL,
         OLLAMA_OPENAI_BASE_URL,
     ]
     async with AsyncExitStack() as stack:
@@ -393,19 +396,57 @@ async def test_full_chain_openai_anthropic_google_groq_ollama_in_order() -> None
     assert prices["openai/gpt-oss-120b"] == prices["qwen2.5:7b"] == (0.0, 0.0)
 
 
-def test_without_paid_keys_the_chain_starts_at_google_then_groq() -> None:
+def test_qwen_judge_price_is_registered_by_default() -> None:
+    s = settings()
+    assert s.llm_extra_prices_per_mtok == {}  # sin LLM_EXTRA_PRICES_PER_MTOK
+    assert s.llm_prices_per_mtok["qwen/qwen3.8-27b"] == (0.0, 0.0)
+    assert s.effective_llm_prices["qwen/qwen3.8-27b"] == (0.0, 0.0)
+
+
+def test_without_paid_keys_the_chain_starts_at_groq_then_google() -> None:
     raw = settings(app_env="development", gemini_api_key=GEMINI_KEY, groq_api_key=GROQ_KEY)
-    assert raw.resolve_llm_tier() == "google_free"
+    assert raw.resolve_llm_tier() == "groq_free"
     s = apply_llm_profile(raw)
-    assert [link.provider for link in build_fallback_chain(s)] == ["google", "groq", "ollama"]
-    assert (s.llm_base_url, s.llm_model) == (GEMINI_OPENAI_BASE_URL, "gemini-3-flash-preview")
+    assert [link.provider for link in build_fallback_chain(s)] == ["groq", "google", "ollama"]
+    assert (s.llm_base_url, s.llm_model) == (GROQ_OPENAI_BASE_URL, "openai/gpt-oss-120b")
     assert (s.llm_fallback_base_url, s.llm_fallback_model) == (
-        GROQ_OPENAI_BASE_URL,
-        "openai/gpt-oss-120b",
+        GEMINI_OPENAI_BASE_URL,
+        "gemini-3-flash-preview",
     )
+    # Juez por defecto: qwen/qwen3.8-27b en Groq (familia distinta al evaluado gpt-oss).
+    assert (s.judge_provider, s.judge_model) == ("inherit", "qwen/qwen3.8-27b")
+    assert s.judge_model != s.llm_model and missing_judge_settings(s) == []
+    assert s.judge_model in s.effective_llm_prices
     groq_only = apply_llm_profile(settings(app_env="staging", groq_api_key=GROQ_KEY))
     assert groq_only.llm_tier == "groq_free"
     assert [link.provider for link in build_fallback_chain(groq_only)] == ["groq"]
+
+
+def test_google_primary_judge_is_gpt_oss_on_groq_or_requires_explicit_judge() -> None:
+    s = apply_llm_profile(
+        settings(
+            app_env="development",
+            llm_tier="google_free",
+            gemini_api_key=GEMINI_KEY,
+            groq_api_key=GROQ_KEY,
+        )
+    )
+    assert s.llm_model == "gemini-3-flash-preview"
+    assert (s.judge_provider, s.judge_model, s.judge_base_url) == (
+        "openai_compatible",
+        "openai/gpt-oss-120b",
+        GROQ_OPENAI_BASE_URL,
+    )
+    assert s.judge_api_key.get_secret_value() == GROQ_KEY and missing_judge_settings(s) == []
+    # Sin GROQ_API_KEY: JUDGE_* explícito obligatorio; uno explícito se respeta.
+    bare = apply_llm_profile(settings(app_env="development", gemini_api_key=GEMINI_KEY))
+    assert missing_judge_settings(bare) == ["judge_model"]
+    with pytest.raises(SystemExit, match="JUDGE_MODEL"):
+        cli._build_judge("llm", bare, AsyncExitStack())
+    custom = apply_llm_profile(
+        settings(app_env="development", gemini_api_key=GEMINI_KEY, judge_model="gemini-2.5-pro")
+    )
+    assert custom.judge_model == "gemini-2.5-pro" and missing_judge_settings(custom) == []
 
 
 @pytest.mark.parametrize("env", ["staging", "production"])
@@ -416,7 +457,7 @@ def test_ollama_is_never_in_the_chain_in_staging_or_production(env: str) -> None
     assert "ollama" not in providers
     expected = ["openai", "anthropic"]
     if env == "staging":
-        expected += ["google", "groq"]
+        expected += ["groq", "google"]
     assert providers == expected
     # local/development: incluido automáticamente; OLLAMA_BASE_URL explícito cambia la URL.
     dev = settings(app_env="development", ollama_base_url="http://gpu-box:11434/v1")
@@ -435,9 +476,9 @@ def test_allow_free_tier_in_production_rule() -> None:
     assert [link.provider for link in build_fallback_chain(with_paid)] == ["openai"]
 
     mvp = settings(**PROD, **free, allow_free_tier_in_production=True)
-    assert [link.provider for link in build_fallback_chain(mvp)] == ["google", "groq"]
+    assert [link.provider for link in build_fallback_chain(mvp)] == ["groq", "google"]
     applied = apply_llm_profile(mvp)
-    assert applied.llm_tier == "google_free" and applied.missing_llm_settings() == []
+    assert applied.llm_tier == "groq_free" and applied.missing_llm_settings() == []
     assert settings(**PROD, **free, allow_free_tier_in_production=True, llm_tier="google_free")
     # mock, Ollama y loopback siguen bloqueados aunque se permita la capa gratuita.
     with pytest.raises(ValidationError, match="mock"):
