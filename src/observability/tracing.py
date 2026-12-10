@@ -5,7 +5,7 @@ producción se usa OTLP (Langfuse y otros backends compatibles vía OTEL_EXPORTE
 """
 
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from typing import Literal
 
@@ -17,6 +17,7 @@ from opentelemetry.trace import Span, SpanKind, Status, StatusCode
 
 from src.observability.context import current_context
 from src.observability.logging import is_sensitive_key, mask_pii
+from src.schemas.pii import PII_CATEGORIES, PIICategory
 
 AttrValue = str | int | float | bool
 
@@ -120,3 +121,12 @@ def stage(name: str, **attrs: object) -> Iterator[Stage]:
             raise
         finally:
             wrapper.set("latency_ms", round((time.perf_counter() - started) * 1000, 3))
+
+
+def record_redaction(span: Stage, counts: Mapping[PIICategory, int]) -> None:
+    """Registra conteo y categorías de PII redactada (nunca los valores originales)."""
+    present = [c for c in PII_CATEGORIES if counts.get(c, 0) > 0]
+    span.set("pii_redacted_total", sum(counts.get(c, 0) for c in PII_CATEGORIES))
+    span.set("pii_categories", ",".join(present))
+    for category in present:
+        span.set(f"pii_count_{category}", counts[category])

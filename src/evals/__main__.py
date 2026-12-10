@@ -1,4 +1,5 @@
-"""CLI del Eval Gate: `python -m src.evals [--judge heuristic|llm] [--llm-provider ...]`.
+"""CLI del Eval Gate: `python -m src.evals [--judge heuristic|llm] [--llm-provider ...]
+[--embedder hashing|real]`.
 
 Por defecto corre 100% offline (juez heurístico + LLM extractivo). Opciones con costo real:
 - `--judge llm`: juez con `JUDGE_MODEL` (distinto de `LLM_MODEL`, con precio registrado) vía
@@ -7,6 +8,9 @@ Por defecto corre 100% offline (juez heurístico + LLM extractivo). Opciones con
 - `--llm-provider primary|fallback`: el agente usa SOLO ese proveedor (sin fallback), para
   comparar ambos con `--json-out`.
 - `--case-delay-seconds N`: pausa entre casos para respetar cuotas RPM (capas gratuitas).
+- `--embedder real`: embeddings del proveedor configurado (OpenAI / Google AI, 1536 dims) en vez
+  del hash offline; el gate reprueba si `embeddings_degraded_count > 0`. Para la certificación
+  semántica de Recall@5 con preguntas parafraseadas: `python -m src.evals.recall --embedder real`.
 
 `LLM_TIER` se resuelve una vez al arrancar (`apply_llm_profile`).
 """
@@ -25,6 +29,7 @@ from redis.asyncio import Redis
 
 from src.config import Settings
 from src.evals.judge import HeuristicJudge, Judge, LLMJudge
+from src.evals.recall import build_embedder
 from src.evals.suite import cleanup_eval, run_suite
 from src.llm.base import LLMCompleter
 from src.llm.factory import (
@@ -68,6 +73,9 @@ async def _main(args: argparse.Namespace) -> int:
     async with AsyncExitStack() as stack:
         judge, judge_name = _build_judge(args.judge, settings, stack)
         llm, llm_name = _build_agent_llm(args.llm_provider, settings, stack)
+        embedder, embedder_name, close_embedder = build_embedder(args.embedder, settings)
+        if close_embedder is not None:
+            stack.push_async_callback(close_embedder)
         pool: AsyncConnectionPool[Any] = AsyncConnectionPool(
             os.environ.get("DATABASE_URL") or "dbname=whatsapp_rag", open=False
         )
@@ -86,6 +94,8 @@ async def _main(args: argparse.Namespace) -> int:
                 turn_budget_standard_seconds=settings.turn_budget_standard_seconds,
                 turn_budget_agentic_seconds=settings.turn_budget_agentic_seconds,
                 case_delay_seconds=args.case_delay_seconds,
+                embedder=embedder,
+                embedder_name=embedder_name,
             )
             output = report.model_dump_json(indent=2)
             print(output)
@@ -115,6 +125,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--judge", choices=["heuristic", "llm"], default="heuristic")
     parser.add_argument(
         "--llm-provider", choices=["offline", "primary", "fallback"], default="offline"
+    )
+    parser.add_argument(
+        "--embedder",
+        choices=["hashing", "real"],
+        default="hashing",
+        help="hashing: offline (tests); real: proveedor configurado (certificación semántica)",
     )
     parser.add_argument("--prefix", default="eval_suite")
     parser.add_argument("--json-out", default=None)

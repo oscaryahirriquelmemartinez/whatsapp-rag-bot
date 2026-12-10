@@ -94,7 +94,7 @@ async def test_hybrid_returns_both_rank_signals_and_flags(pool: Pool, prefix: st
     [hit] = await search(pool, tenant, "reembolso del pedido con factura")
     assert hit.vector_rank == 1 and hit.lexical_rank == 1
     assert hit.is_monetization_sensitive and hit.is_legal_sensitive
-    assert hit.score == pytest.approx(2 / 61)
+    assert hit.score == pytest.approx((1.0 + 0.75) / 61)  # RRF ponderado: vector 1.0, léxico 0.75
 
 
 async def test_search_survives_hostile_query(pool: Pool, prefix: str) -> None:

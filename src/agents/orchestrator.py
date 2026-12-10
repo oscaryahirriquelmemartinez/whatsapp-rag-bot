@@ -3,7 +3,7 @@
 import asyncio
 
 from src.agents.budget import BudgetTracker
-from src.agents.guardrails import REFUSAL, detect_prompt_extraction
+from src.agents.guardrails import REFUSAL, detect_prompt_extraction, redact_user_message
 from src.agents.hitl import is_unambiguous_confirmation
 from src.agents.rag import RagAgent, detect_language
 from src.agents.replies import (
@@ -16,7 +16,7 @@ from src.agents.router import Router
 from src.agents.tool_loop import LoopOutcome, LoopState, Planner, RulePlanner, ToolLoop
 from src.memory.hitl import PendingActionStore
 from src.observability.logging import get_logger
-from src.observability.tracing import stage
+from src.observability.tracing import record_redaction, stage
 from src.schemas.agent import AgentResult
 from src.schemas.chat import RAGDecision
 from src.schemas.memory import HistoryMessage
@@ -55,6 +55,7 @@ class AgentOrchestrator:
         rule_planner: Planner | None = None,
         llm_planner: Planner | None = None,
         budget: BudgetTracker | None = None,
+        pii_redaction_enabled: bool = True,
     ) -> None:
         self._rag = rag
         self._router = router
@@ -67,6 +68,7 @@ class AgentOrchestrator:
         self._rule_planner = rule_planner or RulePlanner()
         self._llm_planner = llm_planner
         self._budget = budget
+        self._pii_redaction = pii_redaction_enabled
 
     async def answer(
         self,
@@ -82,6 +84,8 @@ class AgentOrchestrator:
         with stage("guardrails") as guard:
             blocked = detect_prompt_extraction(question)
             guard.set("blocked", blocked)
+            redaction = redact_user_message(question, enabled=self._pii_redaction)
+            record_redaction(guard, redaction.counts)
         if blocked:
             logger.warning("prompt_extraction_blocked", extra={"tenant_id": tenant_id})
             return AgentResult(
@@ -112,7 +116,7 @@ class AgentOrchestrator:
         if decision.route == "rag":
             result = await self._rag.answer(
                 tenant_id,
-                question,
+                redaction.text,  # hacia el LLM externo solo viaja la versión redactada
                 history,
                 acl_groups=acl_groups,
                 user_id=user_id,
@@ -129,7 +133,7 @@ class AgentOrchestrator:
                 decision=_answer(ask_order_number(decision.language), decision.language),
                 route="cancel_order",
             )
-        return await self._run_tools(decision, question, ctx)
+        return await self._run_tools(decision, question, ctx, llm_text=redaction.text)
 
     async def _resolve_pending(
         self, pending_action: PendingAction, question: str, ctx: ToolContext
@@ -155,19 +159,27 @@ class AgentOrchestrator:
         )
 
     async def _run_tools(
-        self, decision: RouteDecision, question: str, ctx: ToolContext
+        self,
+        decision: RouteDecision,
+        question: str,
+        ctx: ToolContext,
+        *,
+        llm_text: str | None = None,
     ) -> AgentResult:
         lang = decision.language
         agentic = decision.route == "agentic"
         budget = self._agentic if agentic else self._standard
         planner = self._rule_planner
+        text = question  # el planificador determinista no sale del proceso
         if agentic and self._llm_planner is not None:
             # Presupuesto diario agotado: se degrada al planificador determinista (sin LLM).
             if self._budget is not None and await self._budget.is_exhausted():
                 logger.warning("llm_planner_degraded_budget_exhausted")
             else:
                 planner = self._llm_planner
-        state = LoopState(ctx=ctx, text=question, route=decision)
+                # El planificador LLM solo ve la versión redactada.
+                text = question if llm_text is None else llm_text
+        state = LoopState(ctx=ctx, text=text, route=decision)
         try:
             try:
                 async with asyncio.timeout(budget):

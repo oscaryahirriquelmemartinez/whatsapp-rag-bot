@@ -6,6 +6,7 @@ Toda consulta SQL filtra por `tenant_id` y ACL. No existe ruta de búsqueda sin 
 import asyncio
 import re
 import unicodedata
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -33,6 +34,8 @@ _VECTOR_SQL = f"""
     ORDER BY c.embedding <=> %(embedding)s::vector, c.id
     LIMIT %(limit)s
 """
+# Rank léxico = suma es+en (no GREATEST): con GREATEST la config inglesa, que no descarta "en"
+# ni "sobre", empataba a todos los chunks y aplanaba el match exacto en español.
 _LEXICAL_SQL = f"""
     WITH q AS (
         SELECT to_tsquery('spanish', %(query)s) AS es, to_tsquery('english', %(query)s) AS en
@@ -40,7 +43,7 @@ _LEXICAL_SQL = f"""
     SELECT {_COLUMNS}
     FROM chunks c JOIN documents d ON d.id = c.document_id AND d.tenant_id = c.tenant_id, q
     WHERE c.tenant_id = %(tenant)s AND {_ACL} AND (c.tsv_es @@ q.es OR c.tsv_en @@ q.en)
-    ORDER BY GREATEST(ts_rank_cd(c.tsv_es, q.es), ts_rank_cd(c.tsv_en, q.en)) DESC, c.id
+    ORDER BY ts_rank_cd(c.tsv_es, q.es) + ts_rank_cd(c.tsv_en, q.en) DESC, c.id
     LIMIT %(limit)s
 """
 
@@ -52,12 +55,27 @@ def lexical_query(text: str) -> str | None:
     return " | ".join(words) if words else None
 
 
-def rrf_fuse(rankings: list[list[str]], *, k: int = 60) -> list[tuple[str, float]]:
-    """Reciprocal Rank Fusion: score = Σ 1/(k + rank). Desempates deterministas por id."""
+DEFAULT_RRF_VECTOR_WEIGHT = 1.0
+DEFAULT_RRF_LEXICAL_WEIGHT = 0.75
+
+
+def rrf_fuse(
+    rankings: list[list[str]], *, k: int = 60, weights: Sequence[float] | None = None
+) -> list[tuple[str, float]]:
+    """RRF ponderado: score = Σ w_i/(k + rank_i). Desempates deterministas por id.
+
+    `weights=None` equivale a peso 1.0 por ranking (RRF clásico).
+    """
+    if weights is None:
+        weights = [1.0] * len(rankings)
+    elif len(weights) != len(rankings):
+        raise ValueError("weights debe tener la misma longitud que rankings")
+    if any(not w > 0 for w in weights):
+        raise ValueError("cada peso de RRF debe ser > 0")
     scores: dict[str, float] = {}
-    for ranking in rankings:
+    for ranking, weight in zip(rankings, weights, strict=True):
         for rank, item in enumerate(ranking, start=1):
-            scores[item] = scores.get(item, 0.0) + 1.0 / (k + rank)
+            scores[item] = scores.get(item, 0.0) + weight / (k + rank)
     return sorted(scores.items(), key=lambda pair: (-pair[1], pair[0]))
 
 
@@ -78,6 +96,8 @@ async def search_with_status(
     *,
     candidates: int = 20,
     rrf_k: int = 60,
+    rrf_vector_weight: float = DEFAULT_RRF_VECTOR_WEIGHT,
+    rrf_lexical_weight: float = DEFAULT_RRF_LEXICAL_WEIGHT,
     embed_budget_seconds: float | None = None,
     search_budget_seconds: float | None = None,
     reranker: Reranker | None = None,
@@ -147,9 +167,13 @@ async def search_with_status(
     rows = {row["chunk_id"]: row for row in [*lexical_rows, *vector_rows]}
     vector_rank = {row["chunk_id"]: i for i, row in enumerate(vector_rows, start=1)}
     lexical_rank = {row["chunk_id"]: i for i, row in enumerate(lexical_rows, start=1)}
-    fused = rrf_fuse(
-        [[r["chunk_id"] for r in vector_rows], [r["chunk_id"] for r in lexical_rows]], k=rrf_k
-    )
+    # Degradado (sin vector): solo existe la rama léxica y se fusiona sola.
+    rankings = [[r["chunk_id"] for r in lexical_rows]]
+    weights = [rrf_lexical_weight]
+    if not degraded:
+        rankings.insert(0, [r["chunk_id"] for r in vector_rows])
+        weights.insert(0, rrf_vector_weight)
+    fused = rrf_fuse(rankings, k=rrf_k, weights=weights)
     keep = candidates if reranker is not None else request.top_k
     chunks = [
         RetrievedChunk(
@@ -178,6 +202,8 @@ async def hybrid_search(
     *,
     candidates: int = 20,
     rrf_k: int = 60,
+    rrf_vector_weight: float = DEFAULT_RRF_VECTOR_WEIGHT,
+    rrf_lexical_weight: float = DEFAULT_RRF_LEXICAL_WEIGHT,
     embed_budget_seconds: float | None = None,
     search_budget_seconds: float | None = None,
     reranker: Reranker | None = None,
@@ -188,6 +214,8 @@ async def hybrid_search(
         request,
         candidates=candidates,
         rrf_k=rrf_k,
+        rrf_vector_weight=rrf_vector_weight,
+        rrf_lexical_weight=rrf_lexical_weight,
         embed_budget_seconds=embed_budget_seconds,
         search_budget_seconds=search_budget_seconds,
         reranker=reranker,

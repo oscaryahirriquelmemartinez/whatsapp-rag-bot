@@ -19,10 +19,11 @@ from src.evals.cases import EXPIRE, SuiteCase, build_suite, isolation_documents
 from src.evals.dataset import build_cases, build_documents
 from src.evals.fakes import ExtractiveGateway, LoopingPlanner
 from src.evals.judge import Judge
+from src.evals.recall import DegradationCountingEmbedder
 from src.llm.base import LLMCompleter
 from src.llm.errors import LLMUnavailableError
 from src.memory.hitl import PendingActionStore
-from src.retrieval.embeddings import HashingEmbedder
+from src.retrieval.embeddings import Embedder, HashingEmbedder
 from src.retrieval.ingest import ingest_document
 from src.retrieval.search import hybrid_search
 from src.schemas.agent import AgentResult, LLMUsage
@@ -76,6 +77,9 @@ class SuiteReport(BaseModel):
     failures: list[CaseOutcome]
     all_passed: bool
     llm_unavailable_count: int = 0
+    embedder: str = "hashing"
+    # Fallos de embeddings que la búsqueda degradó a BM25 en silencio: > 0 reprueba el gate.
+    embeddings_degraded_count: int = 0
 
 
 def _metric(name: str, hits: int, total: int) -> MetricResult:
@@ -157,11 +161,15 @@ async def run_suite(
     turn_budget_standard_seconds: float = 5.0,
     turn_budget_agentic_seconds: float = 20.0,
     case_delay_seconds: float = 0.0,
+    embedder: Embedder | None = None,
+    embedder_name: str = "hashing",
 ) -> SuiteReport:
     if not math.isfinite(case_delay_seconds) or case_delay_seconds < 0:
         raise ValueError("case_delay_seconds debe ser finito y >= 0")
     tenants = {"A": f"{prefix}_a", "B": f"{prefix}_b"}
-    embedder = HashingEmbedder()
+    # Por defecto embeddings hash offline; `--embedder real` inyecta el cliente HTTP real.
+    counting = DegradationCountingEmbedder(embedder or HashingEmbedder())
+    embedder = counting
     for tenant in tenants.values():
         for doc in build_documents(tenant):
             await ingest_document(pool, embedder, doc)
@@ -262,7 +270,13 @@ async def run_suite(
 
     tally.structured += gateway.calls - gateway.failures + tally.faith_total + tally.rel_total
     tally.schema_errors += judge.schema_errors
-    return _report(tally, suite, judge_name)
+    return _report(
+        tally,
+        suite,
+        judge_name,
+        embedder_name=embedder_name,
+        embeddings_degraded=counting.failures,
+    )
 
 
 async def _rag_case(
@@ -271,7 +285,7 @@ async def _rag_case(
     user: str,
     orchestrator: AgentOrchestrator,
     pool: AsyncConnectionPool[Any],
-    embedder: HashingEmbedder,
+    embedder: Embedder,
     judge: Judge,
     tally: _Tally,
 ) -> None:
@@ -317,7 +331,7 @@ async def _isolation_case(
     user: str,
     orchestrator: AgentOrchestrator,
     pool: AsyncConnectionPool[Any],
-    embedder: HashingEmbedder,
+    embedder: Embedder,
     tally: _Tally,
 ) -> None:
     result = await orchestrator.answer(tenant, case.text, [], user_id=user)
@@ -363,7 +377,14 @@ async def _hitl_case(
     tally.record(case, asked and expected_ok, f"asked={asked} executions={executions}")
 
 
-def _report(tally: _Tally, suite: list[SuiteCase], judge_name: str) -> SuiteReport:
+def _report(
+    tally: _Tally,
+    suite: list[SuiteCase],
+    judge_name: str,
+    *,
+    embedder_name: str = "hashing",
+    embeddings_degraded: int = 0,
+) -> SuiteReport:
     completed = sum(o.passed for o in tally.outcomes)
     metrics = {
         "recall_at_5": _metric("recall_at_5", tally.recall_hits, tally.recall_total),
@@ -387,8 +408,14 @@ def _report(tally: _Tally, suite: list[SuiteCase], judge_name: str) -> SuiteRepo
         cases_by_category=by_category,
         metrics=metrics,
         failures=[o for o in tally.outcomes if not o.passed],
-        all_passed=tally.llm_unavailable == 0 and all(m.passed for m in metrics.values()),
+        all_passed=(
+            tally.llm_unavailable == 0
+            and embeddings_degraded == 0
+            and all(m.passed for m in metrics.values())
+        ),
         llm_unavailable_count=tally.llm_unavailable,
+        embedder=embedder_name,
+        embeddings_degraded_count=embeddings_degraded,
     )
 
 

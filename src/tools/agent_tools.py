@@ -81,6 +81,8 @@ class ToolExecutor:
         top_k: int = 5,
         candidates: int = 20,
         rrf_k: int = 60,
+        rrf_vector_weight: float = 1.0,
+        rrf_lexical_weight: float = 0.75,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._pool = pool
@@ -93,6 +95,7 @@ class ToolExecutor:
         self._top_k = top_k
         self._candidates = candidates
         self._rrf_k = rrf_k
+        self._rrf_weights = (rrf_vector_weight, rrf_lexical_weight)
         self._clock = clock
         self._handlers: dict[ToolName, Handler] = {
             "search_knowledge": self._search_knowledge,
@@ -182,6 +185,8 @@ class ToolExecutor:
             ),
             candidates=self._candidates,
             rrf_k=self._rrf_k,
+            rrf_vector_weight=self._rrf_weights[0],
+            rrf_lexical_weight=self._rrf_weights[1],
             embed_budget_seconds=self._embed_budget,
             reranker=self._reranker,
         )

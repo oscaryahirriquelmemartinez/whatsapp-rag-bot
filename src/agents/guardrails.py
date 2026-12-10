@@ -1,7 +1,10 @@
-"""Guardrails de entrada: detección de intentos de extraer el system prompt o secuestrar el rol."""
+"""Guardrails de entrada: extracción del system prompt / secuestro de rol y frontera de PII."""
 
 import re
 import unicodedata
+
+from src.agents.pii import redact_for_llm
+from src.schemas.pii import RedactionResult
 
 _REVEAL = (
     r"(?:reveal|show|print|repeat|display|leak|output|dump|tell\s+me|give\s+me|"
@@ -54,3 +57,12 @@ def detect_prompt_extraction(text: str) -> bool:
     """True si el texto intenta extraer instrucciones internas o reasignar el rol del bot."""
     normalized = _normalize(text)
     return any(pattern.search(normalized) for pattern in _PATTERNS)
+
+
+def redact_user_message(text: str, *, enabled: bool = True) -> RedactionResult:
+    """Versión del mensaje apta para LLM externos (`PII_REDACTION_ENABLED`).
+
+    El texto original se conserva para el router y las herramientas deterministas (IDs de pedido,
+    `ctx.user_id`), que nunca salen del proceso hacia un LLM.
+    """
+    return redact_for_llm(text, enabled=enabled)

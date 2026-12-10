@@ -7,10 +7,10 @@ import sys
 from datetime import UTC, datetime
 from typing import Any
 
+from src.agents.pii import redact_pii
 from src.observability.context import current_context
+from src.schemas.pii import PII_CATEGORIES
 
-_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-_PHONE_RE = re.compile(r"\+?\d[\d\s().-]{7,}\d")
 _SENSITIVE_KEY_PARTS = (
     "authorization",
     "token",
@@ -39,7 +39,7 @@ _SECRET_PATTERNS = (
     ),
     (
         re.compile(
-            r"(\bauthorization\s*[:=]\s*)(?!(?:Bearer|Basic) \[REDACTED\])"
+            r"(\bauthorization\s*[:=]\s*)(?!(?:Bearer|Basic) \[REDACTED)"
             r"[^\s,;]+(?:\s+[A-Za-z0-9\-._~+/=]+)?",
             re.IGNORECASE,
         ),
@@ -65,12 +65,14 @@ LLM_METRIC_KEYS = frozenset(
         "completion_tokens",
     }
 )
+# Conteos de redacción de PII (enteros, nunca valores): `pii_count_secret` no es un secreto.
+PII_METRIC_KEYS = frozenset(f"pii_count_{c}" for c in PII_CATEGORIES)
 
 
 def is_sensitive_key(key: str, value: Any = None) -> bool:
     normalized = key.lower().replace("-", "_")
     is_count = isinstance(value, int | float) and not isinstance(value, bool)
-    if is_count and normalized in LLM_METRIC_KEYS:
+    if is_count and (normalized in LLM_METRIC_KEYS or normalized in PII_METRIC_KEYS):
         return False  # allowlist explícita; `otp_token=482910` u otras claves siguen redactadas
     return any(part in normalized for part in _SENSITIVE_KEY_PARTS)
 
@@ -83,8 +85,9 @@ def redact_secrets(text: str) -> str:
 
 
 def mask_pii(text: str) -> str:
-    """Redacta secretos y enmascara correos y teléfonos dentro de un texto."""
-    return _PHONE_RE.sub("[PHONE]", _EMAIL_RE.sub("[EMAIL]", redact_secrets(text)))
+    """Frontera de logs y trazas: PII determinista (`[REDACTED_*]`, ver `src.agents.pii`) y
+    después los patrones de secretos heredados (URL con credenciales, `clave=valor`, Basic)."""
+    return redact_secrets(redact_pii(text).text)
 
 
 def _sanitize(value: Any) -> Any:

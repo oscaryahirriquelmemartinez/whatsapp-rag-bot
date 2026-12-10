@@ -5,7 +5,8 @@ from src.observability.logging import JsonFormatter, mask_pii
 
 
 def test_mask_pii() -> None:
-    assert mask_pii("a ana@example.com y +52 55 1234 5678") == "a [EMAIL] y [PHONE]"
+    masked = mask_pii("a ana@example.com y +52 55 1234 5678")
+    assert masked == "a [REDACTED_EMAIL] y [REDACTED_PHONE]"
 
 
 def test_formatter_masks_and_hides_secrets_and_traces() -> None:
@@ -20,7 +21,7 @@ def test_formatter_masks_and_hides_secrets_and_traces() -> None:
     record.headers = {"Authorization": "Bearer abc", "ok": "x"}
     out = JsonFormatter().format(record)
     data = json.loads(out)
-    assert data["message"] == "tel [PHONE]"
+    assert data["message"] == "tel [REDACTED_PHONE]"
     assert data["headers"]["Authorization"] == "[REDACTED]"
     assert data["error_type"] == "ValueError"
     assert "Traceback" not in out and "Bearer" not in out
@@ -43,7 +44,7 @@ def test_bearer_basic_and_sk_redacted_in_message() -> None:
     )
     message = str(out["message"])
     assert "eyJ" not in message and "dXNlcjpw" not in message and "AbCdEf" not in message
-    assert "Bearer [REDACTED]" in message and "Basic [REDACTED]" in message
+    assert "Bearer [REDACTED_SECRET]" in message and "Basic [REDACTED]" in message
 
 
 def test_secret_patterns_redacted_in_extra_string_values() -> None:
