@@ -31,6 +31,12 @@ GROQ_OPENAI_BASE_URL = "https://api.groq.com/openai/v1"
 GROQ_DEFAULT_MODEL = "openai/gpt-oss-120b"
 # Juez gratuito por defecto con primario Groq: familia distinta (Qwen) al evaluado (gpt-oss).
 GROQ_JUDGE_MODEL = "qwen/qwen3.8-27b"
+# Embeddings: OpenAI (estándar) o Google AI (endpoint OpenAI-compatible) con 1536 dimensiones,
+# alineadas con `vector(1536)` de db/schema.sql.
+OPENAI_EMBEDDING_MODEL = "text-embedding-3-large"
+GEMINI_EMBEDDING_MODEL = "gemini-embedding-001"  # sobrescribible con GEMINI_EMBEDDING_MODEL
+EMBEDDING_SCHEMA_DIMS = 1536
+EmbeddingProvider = Literal["custom", "openai", "google", "none"]
 # Perfil ollama: servidor local OpenAI-compatible (solo local/development en modo auto).
 OLLAMA_OPENAI_BASE_URL = "http://127.0.0.1:11434/v1"
 OLLAMA_DEFAULT_MODEL = "qwen2.5:7b"
@@ -65,6 +71,18 @@ class LLMChainLink:
     @property
     def resolved_tier(self) -> ResolvedLLMTier:
         return _CHAIN_TIER_LABEL[self.provider]
+
+
+@dataclass(frozen=True)
+class EmbeddingConfig:
+    """Proveedor de embeddings resuelto (`Settings.resolve_embedding_config`). Sin secretos en
+    `repr`."""
+
+    provider: EmbeddingProvider
+    base_url: str
+    model: str
+    dims: int
+    api_key: SecretStr = SecretStr("")
 
 
 def is_loopback_url(url: str) -> bool:
@@ -164,8 +182,16 @@ class Settings(BaseSettings):
 
     embedding_base_url: str = "https://api.openai.com/v1"
     embedding_api_key: SecretStr = SecretStr("")
-    embedding_model: str = "text-embedding-3-small"
-    embedding_dims: int = Field(default=1536, ge=1, le=2000)
+    embedding_model: str = OPENAI_EMBEDDING_MODEL
+    # Debe coincidir con `vector(1536)` de db/schema.sql (se envía como `dimensions`).
+    embedding_dims: int = Field(default=EMBEDDING_SCHEMA_DIMS, ge=1, le=2000)
+    gemini_embedding_model: str = GEMINI_EMBEDDING_MODEL
+    # TLS con el almacén del sistema (truststore, proxies corporativos); nunca verify=False.
+    embedding_use_system_truststore: bool = True
+
+    # --- Redacción de PII en la frontera hacia LLM externos ----------------------------------
+    # false: solo se redactan credenciales; logs y trazas se redactan SIEMPRE.
+    pii_redaction_enabled: bool = True
 
     # --- Fase 2: presupuesto de latencia (SLA P95: 5 s estándar / 20 s agéntico) -------------
     embedding_timeout_seconds: float = Field(default=1.0, gt=0, le=30)  # por intento
@@ -186,6 +212,8 @@ class Settings(BaseSettings):
     cohere_api_key: SecretStr = SecretStr("")
     cohere_rerank_model: str = "rerank-multilingual-v3.0"
     rerank_timeout_seconds: float = Field(default=1.5, gt=0, le=30)
+    # TLS con el almacén del sistema (truststore); si no está, verify=True. Nunca verify=False.
+    rerank_use_system_truststore: bool = True
 
     # --- Fase 2: observabilidad --------------------------------------------------------------
     # "otlp" usa OTEL_EXPORTER_OTLP_ENDPOINT / OTEL_EXPORTER_OTLP_HEADERS (p. ej. Langfuse).
@@ -203,7 +231,11 @@ class Settings(BaseSettings):
 
     retrieval_top_k: int = Field(default=5, ge=1, le=20)
     retrieval_candidates: int = Field(default=20, ge=1, le=100)
-    rrf_k: int = Field(default=60, ge=1)
+    # RRF ponderado y menos plano (k=10): premia el primer puesto semántico sin anular el
+    # match léxico exacto (lex=1 con peso 0.75 supera a vec=5).
+    rrf_k: int = Field(default=10, ge=1)
+    rrf_vector_weight: float = Field(default=1.0, gt=0)
+    rrf_lexical_weight: float = Field(default=0.75, gt=0)
     allowed_link_domains: list[str] = Field(default_factory=list)
 
     webhook_max_concurrency: int = Field(default=8, ge=1, le=64)
@@ -258,11 +290,12 @@ class Settings(BaseSettings):
             "internal_alert_secret": self.internal_alert_secret.get_secret_value(),
             "whatsapp_app_secret": self.whatsapp_app_secret.get_secret_value(),
             "whatsapp_verify_token": self.whatsapp_verify_token.get_secret_value(),
-            "embedding_api_key": self.embedding_api_key.get_secret_value(),
         }
         if "mock" in self.llm_providers_in_use():
             raise ValueError("El proveedor LLM 'mock' está prohibido en producción")
         missing = [name for name, value in values.items() if not value.strip()]
+        if self.resolve_embedding_config().provider == "none":
+            missing.append("embedding_api_key (o openai_api_key / gemini_api_key)")
         if self.uses_auto_chain():
             missing += self._missing_production_chain()
         elif self.llm_tier == "google_free":
@@ -300,6 +333,43 @@ class Settings(BaseSettings):
                 return []
             return ["openai_api_key o anthropic_api_key (o gemini_api_key / groq_api_key)"]
         return ["openai_api_key o anthropic_api_key (proveedor Paid obligatorio)"]
+
+    def resolve_embedding_config(self) -> EmbeddingConfig:
+        """Proveedor de embeddings por credenciales presentes (siempre `embedding_dims`):
+
+        1) `EMBEDDING_API_KEY` -> `EMBEDDING_BASE_URL` + `EMBEDDING_MODEL` (OpenAI por defecto).
+        2) `OPENAI_API_KEY` -> `OPENAI_BASE_URL` + `EMBEDDING_MODEL` (text-embedding-3-large).
+        3) `GEMINI_API_KEY` -> Google AI OpenAI-compatible + `GEMINI_EMBEDDING_MODEL`.
+        4) Ninguna -> `provider="none"` (no configurado).
+        """
+        if _has(self.embedding_api_key):
+            default_url = self.embedding_base_url.rstrip("/") == OPENAI_DEFAULT_BASE_URL
+            return EmbeddingConfig(
+                "openai" if default_url else "custom",
+                self.embedding_base_url,
+                self.embedding_model,
+                self.embedding_dims,
+                self.embedding_api_key,
+            )
+        if _has(self.openai_api_key):
+            return EmbeddingConfig(
+                "openai",
+                self.openai_base_url,
+                self.embedding_model,
+                self.embedding_dims,
+                self.openai_api_key,
+            )
+        if _has(self.gemini_api_key):
+            return EmbeddingConfig(
+                "google",
+                GEMINI_OPENAI_BASE_URL,
+                self.gemini_embedding_model,
+                self.embedding_dims,
+                self.gemini_api_key,
+            )
+        return EmbeddingConfig(
+            "none", self.embedding_base_url, self.embedding_model, self.embedding_dims
+        )
 
     @property
     def auto_chain_applied(self) -> bool:

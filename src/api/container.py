@@ -37,7 +37,7 @@ def is_configured(settings: Settings) -> bool:
             settings.database_url,
             settings.redis_url,
             not settings.missing_llm_settings(),
-            settings.embedding_api_key.get_secret_value(),
+            settings.resolve_embedding_config().provider != "none",
             settings.whatsapp_app_secret.get_secret_value(),
             settings.whatsapp_access_token.get_secret_value(),
         ]
@@ -53,13 +53,12 @@ async def build_container(settings: Settings, stack: AsyncExitStack) -> Containe
     redis = Redis.from_url(settings.redis_url, decode_responses=True)
     stack.push_async_callback(redis.aclose)
 
-    embedder = HttpEmbeddingClient(
-        settings.embedding_base_url,
-        settings.embedding_api_key.get_secret_value(),
-        settings.embedding_model,
-        dims=settings.embedding_dims,
+    # OpenAI (EMBEDDING_API_KEY / OPENAI_API_KEY) o Google AI (GEMINI_API_KEY), 1536 dims.
+    embedder = HttpEmbeddingClient.from_config(
+        settings.resolve_embedding_config(),
         timeout_seconds=settings.embedding_timeout_seconds,
         max_attempts=settings.embedding_max_attempts,
+        use_system_truststore=settings.embedding_use_system_truststore,
     )
     stack.push_async_callback(embedder.aclose)
 
@@ -81,6 +80,7 @@ async def build_container(settings: Settings, stack: AsyncExitStack) -> Containe
             settings.cohere_api_key.get_secret_value(),
             model=settings.cohere_rerank_model,
             timeout_seconds=settings.rerank_timeout_seconds,
+            use_system_truststore=settings.rerank_use_system_truststore,
         )
         stack.push_async_callback(cohere.aclose)
         reranker = cohere
@@ -98,10 +98,13 @@ async def build_container(settings: Settings, stack: AsyncExitStack) -> Containe
         top_k=settings.retrieval_top_k,
         candidates=settings.retrieval_candidates,
         rrf_k=settings.rrf_k,
+        rrf_vector_weight=settings.rrf_vector_weight,
+        rrf_lexical_weight=settings.rrf_lexical_weight,
         reranker=reranker,
         embed_budget_seconds=settings.embedding_budget_seconds,
         turn_budget_seconds=settings.turn_budget_standard_seconds,
         retrieval_budget_seconds=settings.retrieval_budget_seconds,
+        pii_redaction_enabled=settings.pii_redaction_enabled,
     )
     sender = HttpWhatsAppSender(
         settings.whatsapp_api_base_url,
@@ -143,6 +146,8 @@ async def build_container(settings: Settings, stack: AsyncExitStack) -> Containe
         top_k=settings.retrieval_top_k,
         candidates=settings.retrieval_candidates,
         rrf_k=settings.rrf_k,
+        rrf_vector_weight=settings.rrf_vector_weight,
+        rrf_lexical_weight=settings.rrf_lexical_weight,
     )
     orchestrator = AgentOrchestrator(
         rag,
@@ -155,6 +160,7 @@ async def build_container(settings: Settings, stack: AsyncExitStack) -> Containe
         turn_budget_agentic_seconds=settings.turn_budget_agentic_seconds,
         llm_planner=LLMPlanner(gateway) if settings.agentic_llm_planner_enabled else None,
         budget=budget,
+        pii_redaction_enabled=settings.pii_redaction_enabled,
     )
     processor = MessageProcessor(
         orchestrator,

@@ -12,8 +12,9 @@ from pydantic import ValidationError
 from src.agents.budget import BudgetTracker
 from src.agents.guardrails import REFUSAL, detect_prompt_extraction
 from src.agents.llm import LLMCompleter, LLMUnavailableError
+from src.agents.pii import redact_for_llm
 from src.observability.logging import get_logger, mask_pii, redact_secrets
-from src.observability.tracing import stage
+from src.observability.tracing import record_redaction, stage
 from src.retrieval.embeddings import Embedder
 from src.retrieval.rerank import Reranker
 from src.retrieval.search import RetrievalTimeoutError, search_with_status
@@ -25,6 +26,7 @@ from src.schemas.chat import (
     validate_output_urls,
 )
 from src.schemas.memory import HistoryMessage
+from src.schemas.pii import PII_CATEGORIES, PIICategory
 from src.schemas.retrieval import RetrievedChunk, SearchRequest
 
 logger = get_logger("whatsapp_rag_bot.rag")
@@ -86,18 +88,37 @@ def render_context(chunks: list[RetrievedChunk]) -> str:
     )
 
 
+def redaction_counts(
+    question: str, history: list[HistoryMessage], *, enabled: bool = True
+) -> dict[PIICategory, int]:
+    """Conteo por categoría de lo que `build_user_prompt` redacta (sin valores originales)."""
+    totals: dict[PIICategory, int] = dict.fromkeys(PII_CATEGORIES, 0)
+    for text in [question, *(m.content for m in history)]:
+        for category, count in redact_for_llm(text, enabled=enabled).counts.items():
+            totals[category] += count
+    return totals
+
+
 def build_user_prompt(
-    question: str, history: list[HistoryMessage], chunks: list[RetrievedChunk], language: str
+    question: str,
+    history: list[HistoryMessage],
+    chunks: list[RetrievedChunk],
+    language: str,
+    *,
+    pii_redaction_enabled: bool = True,
 ) -> str:
-    """Ensambla el prompt. La PII del usuario/historial se redacta antes de salir a la API."""
-    turns = "\n".join(
-        f'<turn role="{m.role}">{_escape(mask_pii(m.content))}</turn>' for m in history
-    )
+    """Ensambla el prompt. La PII del usuario/historial se redacta antes de salir a la API
+    (`PII_REDACTION_ENABLED`); las credenciales se redactan siempre."""
+
+    def clean(text: str) -> str:
+        return _escape(redact_for_llm(text, enabled=pii_redaction_enabled).text)
+
+    turns = "\n".join(f'<turn role="{m.role}">{clean(m.content)}</turn>' for m in history)
     return (
         f"{render_context(chunks)}\n\n"
         f"<conversation_history>\n{turns}\n</conversation_history>\n\n"
         f"<language>{language}</language>\n"
-        f"<user_message>{_escape(mask_pii(question))}</user_message>"
+        f"<user_message>{clean(question)}</user_message>"
     )
 
 
@@ -146,10 +167,13 @@ class RagAgent:
         top_k: int = 5,
         candidates: int = 20,
         rrf_k: int = 60,
+        rrf_vector_weight: float = 1.0,
+        rrf_lexical_weight: float = 0.75,
         reranker: Reranker | None = None,
         embed_budget_seconds: float | None = 1.5,
         turn_budget_seconds: float = 5.0,
         retrieval_budget_seconds: float | None = 2.5,
+        pii_redaction_enabled: bool = True,
     ) -> None:
         self._pool = pool
         self._embedder = embedder
@@ -159,10 +183,12 @@ class RagAgent:
         self._top_k = top_k
         self._candidates = candidates
         self._rrf_k = rrf_k
+        self._rrf_weights = (rrf_vector_weight, rrf_lexical_weight)
         self._reranker = reranker
         self._embed_budget = embed_budget_seconds
         self._turn_budget = turn_budget_seconds
         self._retrieval_budget = retrieval_budget_seconds
+        self._pii_redaction = pii_redaction_enabled
 
     async def answer(
         self,
@@ -221,6 +247,8 @@ class RagAgent:
                 ),
                 candidates=self._candidates,
                 rrf_k=self._rrf_k,
+                rrf_vector_weight=self._rrf_weights[0],
+                rrf_lexical_weight=self._rrf_weights[1],
                 embed_budget_seconds=max(embed_budget, 0.001),
                 search_budget_seconds=max(search_budget, 0.001),
                 reranker=self._reranker,
@@ -237,9 +265,14 @@ class RagAgent:
                 retrieval_degraded=outcome.degraded,
             )
 
-        prompt = build_user_prompt(question, history, chunks, language)
+        prompt = build_user_prompt(
+            question, history, chunks, language, pii_redaction_enabled=self._pii_redaction
+        )
         started = time.perf_counter()
         with stage("llm") as llm_span:
+            record_redaction(
+                llm_span, redaction_counts(question, history, enabled=self._pii_redaction)
+            )
             try:
                 text, usage = await self._gateway.complete(
                     SYSTEM_PROMPT, prompt, budget_seconds=remaining()

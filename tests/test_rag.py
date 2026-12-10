@@ -83,7 +83,7 @@ def test_pii_is_masked_before_leaving_the_process() -> None:
     history = [HistoryMessage(role="user", content="mi correo es ana@example.com")]
     prompt = build_user_prompt("llámame al +52 55 1234 5678", history, [chunk("x")], "es")
     assert "ana@example.com" not in prompt and "5678" not in prompt
-    assert "[EMAIL]" in prompt and "[PHONE]" in prompt
+    assert "[REDACTED_EMAIL]" in prompt and "[REDACTED_PHONE]" in prompt
 
 
 def test_parse_decision_strict() -> None:

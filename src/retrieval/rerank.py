@@ -2,12 +2,14 @@
 
 import asyncio
 import math
+import ssl
 from collections.abc import Awaitable, Callable
 from typing import Protocol
 
 import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from src.llm.openai_compat import build_ssl_verify
 from src.observability.logging import get_logger, mask_pii
 from src.retrieval.embeddings import _tokens
 from src.schemas.retrieval import RetrievedChunk
@@ -76,15 +78,24 @@ class CohereReranker:
         model: str = "rerank-multilingual-v3.0",
         base_url: str = "https://api.cohere.com",
         timeout_seconds: float = 1.5,
+        use_system_truststore: bool = True,
         client: httpx.AsyncClient | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._model = model
         self._headers = {"Authorization": f"Bearer {api_key}"}
         self._sleep = sleep
-        self._client = client or httpx.AsyncClient(
-            base_url=base_url, timeout=httpx.Timeout(timeout_seconds)
-        )
+        # Solo informativo (tests/diagnóstico): contexto TLS efectivo o `True` (certifi).
+        self.tls_verify: ssl.SSLContext | bool = True
+        if client is None:
+            # Almacén del sistema vía `truststore`; sin él, `verify=True`. Nunca `verify=False`.
+            self.tls_verify = build_ssl_verify(use_system_truststore)
+            client = httpx.AsyncClient(
+                base_url=base_url,
+                timeout=httpx.Timeout(timeout_seconds),
+                verify=self.tls_verify,
+            )
+        self._client = client
 
     async def aclose(self) -> None:
         await self._client.aclose()
